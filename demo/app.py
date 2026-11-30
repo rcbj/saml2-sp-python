@@ -40,8 +40,17 @@ SECRET = os.environ["SESSION_SECRET"].encode() if os.environ.get("SESSION_SECRET
 SESSION_MS = 8 * 3600_000
 MAX_SESSIONS = 10_000
 MAX_BODY = 512 * 1024
-STYLES = (HERE / "public" / "styles.css").read_bytes()
-APP_JS = (HERE / "public" / "app.js").read_bytes()
+def _public(name: str) -> bytes:
+    return (HERE / "public" / name).read_bytes()
+
+
+STYLES = _public("styles.css")
+APP_JS = _public("app.js")
+MENU_JS = _public("menu.js")
+PANES_JS = _public("panes.js")
+PEP_JS = _public("pep.js")
+STATIC_JS = {"/app.js": APP_JS, "/menu.js": MENU_JS, "/panes.js": PANES_JS, "/pep.js": PEP_JS}
+SIGNED_IN_CSP = "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
 BINDINGS = ("post", "redirect", "artifact")
 BINDING_LABEL = {"post": "HTTP-POST", "redirect": "HTTP-Redirect", "artifact": "HTTP-Artifact"}
 LOG_SIZE = 25
@@ -75,7 +84,8 @@ def _public_from_argv(argv: list[str]) -> tuple[str | None, bool, str | None]:
     return public, given, config
 
 
-PUBLIC_URL, PUBLIC_URL_GIVEN, CONFIG_ARG = _public_from_argv(sys.argv[1:])
+# A test imports this module. Only the demo process reads its own arguments.
+PUBLIC_URL, PUBLIC_URL_GIVEN, CONFIG_ARG = _public_from_argv(sys.argv[1:] if __name__ == "__main__" else [])
 CONFIG = str(Path(CONFIG_ARG).resolve() if CONFIG_ARG else HERE / "saml.json")
 
 
@@ -201,8 +211,14 @@ def start_receiver(sp: ServiceProvider) -> None:
     tls = {}
     if getattr(sp.config, "idp_ca", None):
         tls["ca"] = sp.config.idp_ca
-    tls["cert"] = sp.config.certificate_pem
-    tls["key"] = sp.config.private_key_pem
+    client_cert = getattr(sp.config, "ssf_client_certificate", None)
+    client_key = getattr(sp.config, "ssf_client_key", None)
+    if client_cert and client_key:
+        tls["cert"] = client_cert
+        tls["key"] = client_key
+    else:
+        tls["cert"] = sp.config.certificate_pem
+        tls["key"] = sp.config.private_key_pem
 
     def on_end(ids, event):
         for sid in ids:
@@ -258,6 +274,9 @@ def start_receiver(sp: ServiceProvider) -> None:
                 log_for(sid, entry)
 
     built.on("*", on_event)
+    if sp.pep() is not None:
+        built.pep(sp.pep())
+    built.add_subjects(SignalsReceiver.add_subjects_setting(SSF if isinstance(SSF, dict) else {}))
     receiver = built
 
     def run() -> None:
@@ -343,14 +362,60 @@ def same_person(a, b) -> bool:
     return a.issuer == b.issuer and a.name_id == b.name_id and (a.name_id_format or "") == (b.name_id_format or "")
 
 
-def page(title: str, body: str) -> str:
+def display_name(login) -> str:
+    """The username from the assertion, else the NameID."""
+    name = login.username() if hasattr(login, "username") else None
+    if isinstance(name, str) and name:
+        return name
+    fallback = getattr(login, "name_id", None)
+    return fallback if isinstance(fallback, str) else ""
+
+
+def _initial(name: str) -> str:
+    for char in name:
+        if char.isalnum():
+            return char.upper()
+    return "?"
+
+
+def site_nav() -> str:
+    links = [("/", "Demo home"), ("/attribute-protected", "Attribute-protected"), ("/orders/42", "Order 42")]
+    items = "".join(f'<a href="{href}">{esc(label)}</a>' for href, label in links)
+    return f'<nav class="site-nav" aria-label="Demo pages">{items}</nav>'
+
+
+def user_menu(login) -> str:
+    name = display_name(login)
+    initial = _initial(name)
+    return (
+        f'<details class="acct-menu"><summary aria-label="Account menu">'
+        f'<span class="avatar" aria-hidden="true">{esc(initial)}</span>'
+        f'<span class="menu-name" title="{esc(name)}">{esc(name)}</span>'
+        f'<span class="caret" aria-hidden="true">▾</span></summary>'
+        f'<div class="menu" role="menu"><p class="menu-head">Signed in</p>'
+        f'<div class="menu-row static"><span class="avatar" aria-hidden="true">{esc(initial)}</span>'
+        f'<span class="menu-who"><span>{esc(name)}</span></span></div>'
+        f'<div class="menu-sep"></div>'
+        f'<a class="menu-row" role="menuitem" href="/login?force=1">'
+        f'<span class="avatar plus" aria-hidden="true">+</span>Sign in with another account</a>'
+        f'<p class="muted small menu-note">The identity provider asks who you are (ForceAuthn), even if it already knows.</p>'
+        f'<div class="menu-sep"></div>'
+        f'<form method="post" action="/logout"><button class="menu-row" type="submit" role="menuitem">Sign out {esc(name)}</button></form>'
+        f'</div></details>'
+    )
+
+
+def page(title: str, body: str, session=None, scripts: bool = False) -> str:
+    nav = site_nav() if session else ""
+    menu = user_menu(session["login"]) if session else ""
+    tags = '<script src="/app.js"></script><script src="/menu.js"></script><script src="/panes.js"></script><script src="/pep.js"></script>' if scripts else ""
     return f"""<!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{esc(title)}</title><link rel="stylesheet" href="/styles.css"></head>
-<body><header><a href="/">saml2-sp demo</a></header><main>
+<body><header class="topbar"><a href="/">saml2-sp demo</a>{nav}{menu}</header><main>
 {body}
-</main><footer>A traditional web application signing in with SAML 2.0.</footer></body>
+</main><footer>A traditional web application signing in with SAML 2.0.</footer>{tags}</body>
 </html>
 """
 
@@ -360,7 +425,8 @@ def tabs(base: str, active: str, count: int = 0) -> str:
         current = ' aria-current="page"' if name == active else ""
         return f'<a class="page-tab" role="tab" href="{base}/?tab={name}" aria-selected="{str(name == active).lower()}"{current}>{label}</a>'
     shown = f'<span class="count" id="signal-count">{count or ""}</span>'
-    return f'<nav class="page-tabs" role="tablist" aria-label="Sections">{tab("identity", "Identity")}{tab("events", "CAEP &amp; RISC events " + shown)}</nav>'
+    policy = tab("pep", "Policy enforcement") if isinstance(FILE.get("pep"), dict) else ""
+    return f'<nav class="page-tabs" role="tablist" aria-label="Sections">{tab("identity", "Identity")}{tab("events", "CAEP &amp; RISC events " + shown)}{policy}</nav>'
 
 
 def member(value) -> str:
@@ -422,7 +488,7 @@ def events_panel(base: str, session: dict, notice: str | None) -> str:
 def account_bar(accounts: list[dict], current: dict) -> str:
     items = []
     for item in accounts:
-        name = esc(item["session"]["login"].name_id)
+        name = esc(display_name(item["session"]["login"]))
         if item["session"] is current:
             items.append(f'<li aria-current="true"><strong>{name}</strong></li>')
         else:
@@ -455,18 +521,25 @@ def home(session, sp, problem, tab="identity", notice=None, accounts=None, gone=
         count = len(session["signals"])
         last = session["signals"][0]["id"] if session["signals"] else 0
         gone_row = f'<p class="notice">{esc(gone)}</p>' if gone else ""
-        panel = events_panel(base, session, notice) if tab == "events" else identity
-        return page("Signed in", f'<h1>Signed in as {esc(login.name_id)}</h1>{account_bar(accounts, session)}{gone_row}{tabs(base, tab, count)}'
+        if tab == "events":
+            panel = events_panel(base, session, notice)
+        elif tab == "pep" and isinstance(FILE.get("pep"), dict):
+            panel = pep_panel()
+        else:
+            panel = identity
+        return page("Signed in", f'<h1>Signed in as {esc(display_name(login))}</h1>{account_bar(accounts, session)}{gone_row}{tabs(base, tab, count)}'
                     f'<p id="signal-banner" class="problem" hidden></p><p id="signal-toast" class="notice" hidden></p>'
+                    f'<div class="pane-tools"><button type="button" class="small" id="panes-toggle" hidden>Collapse all</button></div>'
                     f'<div role="tabpanel" id="panel" data-base="{base}" data-tab="{tab}" data-last-id="{last}">{panel}</div>'
-                    f'<form method="post" action="{base}/logout" class="inline"><button type="submit">Sign out of this account</button></form><script src="/app.js"></script>')
+                    f'<form method="post" action="{base}/logout" class="inline"><button type="submit">Sign out of this account</button></form>',
+                    session, True)
     request_binding = "(configuration not loaded)"
     entity = "the identity provider"
     if sp is not None:
         request_binding = "HTTP-POST" if sp.config.request_binding == "post" else "HTTP-Redirect"
         entity = sp.idp.entity_id
-    buttons = "\n".join(
-        f'<a class="button{" primary" if sp is not None and binding == sp.config.response_binding else ""}" href="/login?binding={binding}">Sign in — response by {BINDING_LABEL[binding]}</a>'
+    buttons = '<a class="button primary" href="/login">Sign in</a>\n' + "\n".join(
+        f'<a class="button" href="/login?binding={binding}">Sign in — response by {BINDING_LABEL[binding]}</a>'
         for binding in BINDINGS
     )
     problem_row = f'<p class="problem">{esc(problem)}</p>' if problem else ""
@@ -474,6 +547,63 @@ def home(session, sp, problem, tab="identity", notice=None, accounts=None, gone=
                 f"<p>Service provider-initiated single sign-on: this application sends a <strong>signed</strong> AuthnRequest on "
                 f"<strong>{esc(request_binding)}</strong> to {esc(entity)}, and asks for the Response on the binding you pick.</p>"
                 f'<p class="buttons">{buttons}</p><p><a href="/saml/metadata">This service provider\'s metadata</a></p>')
+
+
+def pep_status_map() -> dict:
+    """The embedded PEP's status for /live-status and /pep-status. No secret."""
+    if not isinstance(FILE.get("pep"), dict):
+        return {}
+    try:
+        sp = service_provider()
+    except Exception as err:
+        return {"running": False, "lastError": str(err)}
+    embedded = sp.pep()
+    if embedded is None:
+        return {"running": False, "lastError": "no pep section is configured"}
+    from saml2_sp.pep import status_map
+    return status_map(embedded)
+
+
+def pep_fragment() -> str:
+    state = pep_status_map()
+    rows = "".join(
+        f"<tr><th>{esc(key)}</th><td>{esc(state.get(key))}</td></tr>"
+        for key in (
+            "name", "mode", "application", "registered", "running", "holdsPolicy",
+            "policyCount", "syncToken", "eventStream", "eventsReceived", "decisions", "lastError",
+        )
+    )
+    return (
+        '<details class="pane card" id="pep-state" open><summary><h2>Policy enforcement</h2></summary>'
+        f'<table class="facts">{rows}</table></details>'
+    )
+
+
+def pep_panel() -> str:
+    return f'<div id="pep-panel">{pep_fragment()}</div>'
+
+
+def _decision_body(session, action: str, resource_type: str, resource_id: str, kind: str, why: str, obligations) -> tuple[str, str]:
+    if resource_type == "attribute-protected":
+        note = "<p><small>The policy permits read on attribute-protected when attr1 is abc123. The PEP asked the PIP; the value is not in the assertion.</small></p>"
+        if kind == "PERMIT":
+            return "Attribute-protected", (
+                '<h1>Allowed</h1><p class="notice">The PEP permitted it: your <code>attr1</code> is <code>abc123</code>.</p>' + note
+            )
+        if kind == "DENY":
+            return "Forbidden", f'<h1>Not allowed</h1><p class="problem">The PEP denied it: {esc(why)}</p>{note}'
+        return "Forbidden", f'<h1>No decision</h1><p class="problem">The PEP could not decide: {esc(why)}</p>'
+    extra = ""
+    if obligations:
+        names = ", ".join(esc(getattr(item, "kind", None) or getattr(item, "type", None) or item) for item in obligations)
+        extra = f"<p><small>Obligations: {names}</small></p>"
+    if kind == "PERMIT":
+        return f"Order {resource_id}", f"<h1>Order {esc(resource_id)}</h1><p>The PEP permitted <code>{esc(action)}</code>.</p>{extra}"
+    if kind == "DENY":
+        return "Forbidden", (
+            f'<h1>Not allowed</h1><p class="problem">The PEP denied <code>{esc(action)}</code> on order {esc(resource_id)}: {esc(why)}</p>'
+        )
+    return "Forbidden", f'<h1>No decision</h1><p class="problem">The PEP could not decide.</p>'
 
 
 class Stream:
@@ -580,8 +710,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/styles.css":
             self._send(200, STYLES, {"content-type": "text/css; charset=utf-8", "cache-control": "max-age=300"})
             return
-        if path == "/app.js":
-            self._send(200, APP_JS, {"content-type": "text/javascript; charset=utf-8", "cache-control": "max-age=300"})
+        if path in STATIC_JS:
+            self._send(200, STATIC_JS[path], {"content-type": "text/javascript; charset=utf-8", "cache-control": "max-age=300"})
             return
         import re
         scoped = re.fullmatch(r"/u/([A-Za-z0-9_-]{6,32})(/.*)?", path)
@@ -620,13 +750,14 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as err:
                 _drop_sp()
                 problem = f"The service provider is not configured yet: {err}. Run the setup script (python scripts/configure_iya_sts.py)."
-            tab = "events" if (query.get("tab") or [""])[0] == "events" else "identity"
+            asked_tab = (query.get("tab") or [""])[0]
+            tab = asked_tab if asked_tab in ("events", "pep") else "identity"
             verify = (query.get("verify") or [""])[0]
             notice = "Verification event requested; it shows in the log within a few seconds." if verify == "sent" else "The identity provider refused the verification request; see the demo's log." if verify == "failed" else None
             gone = "The account you opened is no longer signed in here." if query.get("gone") else None
             headers = {}
             if session:
-                headers["content-security-policy"] = "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+                headers["content-security-policy"] = SIGNED_IN_CSP
             self._send(200, home(session, sp, gone if gone and not session else problem, tab, notice, accounts_of_set(cookies_of(self.headers.get("cookie")).get("aset")), gone), headers)
             return
         if path == "/saml/metadata" and method == "GET":
@@ -665,6 +796,21 @@ class Handler(BaseHTTPRequestHandler):
                 tell(item["sid"], "signed-out", {})
             self._redirect("/", {"status": 303, "set-cookie": cookie("aset", "", max_age=0)})
             return
+        if path == "/attribute-protected":
+            action = "read" if method == "GET" else "write"
+            self._protected(action, "attribute-protected", "attr1")
+            return
+        order = re.fullmatch(r"/orders/([^/]+)", path)
+        if order:
+            action = "read" if method == "GET" else "write"
+            self._protected(action, "order", order.group(1))
+            return
+        if path == "/pep-status" and method == "GET":
+            self._pep_status(False)
+            return
+        if path == "/pep-status.html" and method == "GET":
+            self._pep_status(True)
+            return
         self._send(404, page("Not found", "<h1>Not found</h1>"))
 
     def _live_status(self) -> None:
@@ -672,15 +818,63 @@ class Handler(BaseHTTPRequestHandler):
         alive = [found for found in sessions.values() if found["expires"] > now]
         subject = None
         if alive:
-            name = getattr(alive[0]["login"], "name_id", None)
-            subject = name if isinstance(name, str) and name else None
+            subject = display_name(alive[0]["login"]) or None
         body = {
             "signedIn": bool(alive),
             "subject": subject,
             "receiver": receiver_state,
             "events": [{"type": item["type"], "jti": item["jti"]} for item in list(live_events)],
         }
+        if isinstance(FILE.get("pep"), dict):
+            body["pep"] = pep_status_map()
         self._send(200, json.dumps(body), {"content-type": "application/json"})
+
+    def _signed_in_account(self):
+        found = accounts_of_set(cookies_of(self.headers.get("cookie")).get("aset"))
+        return found[0] if found else None
+
+    def _protected(self, action: str, resource_type: str, resource_id: str) -> None:
+        here = self._signed_in_account()
+        if here is None:
+            self._send(401, page("Sign in first", '<h1>Sign in first</h1><p><a class="button primary" href="/login">Sign in</a></p>'))
+            return
+        session = here["session"]
+        try:
+            sp = service_provider()
+        except Exception:
+            _drop_sp()
+            self._send(403, page(
+                "Not allowed",
+                '<h1>Not allowed</h1><p class="problem">No decision could be asked for: the service provider is not configured</p>',
+                session, True,
+            ), {"content-security-policy": SIGNED_IN_CSP})
+            return
+        from saml2_sp.pep import access_of, decision_kind, decision_why, http_status, obligations_of, unavailable
+        try:
+            if sp.pep() is None:
+                decision = unavailable("no pep section is configured")
+            else:
+                access = access_of(action, resource_type, resource_id)
+                if receiver is not None:
+                    decision = sp.decide_session(receiver.session_index, here["sid"], session["login"], access)
+                else:
+                    decision = sp.decide(session["login"], access)
+        except Exception as err:
+            decision = unavailable(str(err))
+        title, body = _decision_body(session, action, resource_type, resource_id, decision_kind(decision), decision_why(decision), obligations_of(decision))
+        self._send(http_status(decision), page(title, body, session, True), {"content-security-policy": SIGNED_IN_CSP})
+
+    def _pep_status(self, fragment: bool) -> None:
+        if self._signed_in_account() is None:
+            if fragment:
+                self._send(401, "Sign in first", {"content-type": "text/plain; charset=utf-8"})
+            else:
+                self._send(401, json.dumps({"signedIn": False}), {"content-type": "application/json", "cache-control": "no-store"})
+            return
+        if fragment:
+            self._send(200, pep_fragment(), {"content-type": "text/html; charset=utf-8"})
+            return
+        self._send(200, json.dumps({"pep": pep_status_map()}), {"content-type": "application/json", "cache-control": "no-store"})
 
     def _events(self, here: dict, query: dict) -> None:
         sid = here["sid"]
@@ -717,13 +911,14 @@ class Handler(BaseHTTPRequestHandler):
         asked = (query.get("binding") or [None])[0]
         response_binding = asked if asked in BINDINGS else None
         nonce = base64.b64encode(secrets.token_bytes(16)).decode()
-        again = account_of(self.headers.get("cookie"), (query.get("account") or [""])[0]) if query.get("account") else None
+        force = (query.get("force") or [""])[0] == "1"
+        again = None if force else account_of(self.headers.get("cookie"), (query.get("account") or [""])[0]) if query.get("account") else None
         add = (query.get("add") or [""])[0] == "1"
         request = sp.login(
             relay_state="/",
             nonce=nonce,
             response_binding=response_binding,
-            force_authn=bool(add or again),
+            force_authn=bool(add or again or force),
             subject_hint=again["session"]["login"].name_id if again else None,
             subject_hint_format=again["session"]["login"].name_id_format if again and again["session"]["login"].name_id_format else None,
         )
@@ -829,6 +1024,11 @@ def main() -> None:
     finally:
         if receiver is not None:
             receiver.stop()
+        if _sp is not None and _sp.pep() is not None:
+            try:
+                _sp.pep().stop()
+            except Exception:
+                pass
         server.server_close()
 
 

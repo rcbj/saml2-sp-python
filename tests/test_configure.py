@@ -18,7 +18,9 @@ from configure_iya_sts import (
     idp_metadata_url,
     metadata_for,
     on_port,
+    orders_policy,
     parse_args,
+    pep_plan,
     plan_for,
     realm_of,
     ssf_calls,
@@ -64,7 +66,11 @@ def test_registers_from_the_metadata_document(directory):
     assert {item["attribute"]: item["value"] for item in sets} == ENCRYPTION
     assert any(call["path"] == "https://localhost:8081/saml2/metadata/http%3A%2F%2Flocalhost%3A3000%2Fsaml%2Fmetadata" for call in plan)
     assert next(call["body"] for call in plan if call["path"].endswith("/admin-api/config/set")) == MULTIPLE_ACCOUNTS
-    assert plan[-1]["path"].endswith("/users/create")
+    assert any(call["path"].endswith("/users/create") for call in plan)
+    assert plan[-2]["path"].endswith("/policies/define-person-attribute")
+    assert plan[-1]["path"].endswith("/users/set-attribute")
+    assert plan[-1]["body"]["attribute"] == "attr1"
+    assert plan[-1]["body"]["value"] == "abc123"
     assert not any(call["path"].endswith("/users/create") for call in plan_for(files, "https://localhost:8081", "", "x"))
 
 
@@ -75,15 +81,19 @@ def test_ssf_block_grants_shared_signals_access(directory):
     with_ssf.write_text(json.dumps(raw), encoding="utf-8")
     files = files_of(str(with_ssf))
     assert files.ssf_transmitter == "https://localhost:8081"
-    calls = ssf_calls(files, "https://localhost:8081", "PEM")
+    calls = ssf_calls(files, "https://localhost:8081")
     assert [call["path"].replace("https://localhost:8081/admin-api", "") for call in calls] == [
-        "/applications/add", "/roles/add-member", "/tls/trust/add", "/applications/add-certificate",
+        "/applications/add", "/roles/add-member",
     ]
     assert calls[0]["body"] == {"application": "http://localhost:3000/saml/metadata", "attribute": "oauthAllowedScope", "value": "ssf.manage"}
     assert calls[1]["body"] == {"role": "SSF_MANAGE", "kind": "application", "member": "http://localhost:3000/saml/metadata"}
-    assert any(call["path"].endswith("/applications/add-certificate") for call in plan_for(files, "https://localhost:8081", "", "x"))
+    planned = plan_for(files, "https://localhost:8081", "", "x")
+    assert any(call["path"].endswith("/applications/issue-tls-client-certificate") for call in planned)
+    assert any(call["path"].endswith("/tls/trust/remove") for call in planned)
+    assert any(call["path"].endswith("/applications/remove-certificate") for call in planned)
+    assert not any(call["path"].endswith("/tls/trust/add") or call["path"].endswith("/applications/add-certificate") for call in planned)
     plain = files_of(str(directory / "saml.json"))
-    assert not any(call["path"].endswith("/applications/add-certificate") for call in plan_for(plain, "https://localhost:8081", "", "x"))
+    assert not any(call["path"].endswith("/applications/issue-tls-client-certificate") for call in plan_for(plain, "https://localhost:8081", "", "x"))
 
 
 def test_signals_false_skips_shared_signals_access(directory):
@@ -105,7 +115,10 @@ def test_signals_false_skips_shared_signals_access(directory):
 
 def re_path(path: str) -> bool:
     import re
-    return re.search(r"/applications/add$|/roles/add-member|/tls/trust/add|/applications/add-certificate", path) is not None
+    return re.search(
+        r"/applications/add$|/roles/add-member|/applications/issue-tls-client-certificate|/tls/trust/remove|/applications/remove-certificate",
+        path,
+    ) is not None
 
 
 def test_keeps_a_realms_base_and_refuses_any_other_path():
@@ -130,6 +143,13 @@ def test_takes_its_options_and_refuses_plain_http():
         parse_args(["--public-url", ""], {})
     with pytest.raises(SystemExit, match="Unknown argument"):
         parse_args(["--bogus"], {})
+    assert parse_args(["--pep"], {}).pep == "local"
+    assert parse_args(["--pep"], {}).pep_name == "pep-saml-demo"
+    central = parse_args(["--pep", "central", "--pep-name", "pep-other"], {})
+    assert central.pep == "central"
+    assert central.pep_name == "pep-other"
+    with pytest.raises(SystemExit, match="local or central"):
+        parse_args(["--pep", "nope"], {})
 
 
 def test_registers_a_loopback_entity_on_the_demo_port(directory):
@@ -175,3 +195,20 @@ def test_registers_a_loopback_entity_on_the_demo_port(directory):
     assert registered["fields"]["samlSpMetadata"] == xml
     assert json.loads(meta.read_text(encoding="utf-8"))["ssf"]["pollIntervalMs"] == 3000
     assert isinstance(Path, type)
+
+
+def test_orders_policy_and_the_pep_plan(directory):
+    text = orders_policy()
+    assert 'id = "urn:saml-sp-demo:samlspdemo:orders"' in text
+    assert 'kind == "attribute-protected"' in text
+    assert 'attr1 == "abc123"' in text
+    assert "integerGreaterThan(stringBagSize(acr), 0)" in text
+    locked = orders_policy("samlspdemolocked", "deny")
+    assert "samlspdemolocked" in locked
+    assert "integerGreaterThan" not in locked
+    files = files_of(str(directory / "saml.json"))
+    lines = "\n".join(pep_plan(files, "https://localhost:8081", "pep-saml-demo", "local"))
+    assert "issue-pep-credential" in lines
+    assert "subject.acr -> urn:example:acr" in lines
+    assert "generated/pep-key.pem" in lines
+    assert '"mode": "local"' in lines

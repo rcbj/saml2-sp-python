@@ -18,9 +18,28 @@ _DATETIME = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z$")
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
+# The username, in order. A transient NameID is not a username.
+USERNAME_ATTRIBUTES = (
+    "username",
+    "preferred_username",
+    "urn:oid:0.9.2342.19200300.100.1.1",
+    "uid",
+    "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/name",
+)
+
+
 class SamlLogin:
     def __init__(self, **fields: object) -> None:
         self.__dict__.update(fields)
+
+    def username(self) -> str | None:
+        """The first non-empty value of the first username attribute, or None."""
+        attributes = getattr(self, "attributes", None) or {}
+        for name in USERNAME_ATTRIBUTES:
+            for value in attributes.get(name) or []:
+                if value:
+                    return value
+        return None
 
     def __repr__(self) -> str:
         return f"SamlLogin({self.__dict__!r})"

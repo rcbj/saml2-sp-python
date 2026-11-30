@@ -50,18 +50,63 @@ class ServiceProvider:
         self.config = config
         self._idp = idp
         self._replay_cache = replay_cache or MemoryReplayCache()
+        self._pep = None
 
     @staticmethod
     def create(config: dict, base_dir: str | None = None, replay_cache=None) -> "ServiceProvider":
         provider = ServiceProvider(resolve_config(config, base_dir), None, replay_cache)
         provider.refresh_metadata()
+        provider._start_pep()
         return provider
 
     @staticmethod
     def from_file(path: str, overrides: dict | None = None, replay_cache=None) -> "ServiceProvider":
         provider = ServiceProvider(read_config_file(path, overrides), None, replay_cache)
         provider.refresh_metadata()
+        provider._start_pep()
         return provider
+
+    def _start_pep(self) -> None:
+        """Build and start the embedded PEP once the IdP entityID is known.
+
+        An unreachable service is retried on the PEP's own thread. The
+        constructor does not do this.
+        """
+        section = getattr(self.config, "pep", None)
+        if not section:
+            return
+        from saml2_sp.pep import build
+        entity_id = "" if self._idp is None or not getattr(self._idp, "entity_id", None) else self._idp.entity_id
+        self._pep = build(
+            section,
+            entity_id,
+            self.config.entity_id,
+            self.config.private_key_pem,
+            getattr(self.config, "ssf_client_key", None),
+        )
+        try:
+            self._pep.start()
+        except Exception as err:
+            from saml2_sp.pep import _detail
+            raise SamlError("config", _detail(err)) from err
+
+    def pep(self):
+        """The embedded PEP, when the configuration has a ``pep`` section."""
+        return self._pep
+
+    def decide(self, login, access):
+        """One access for a validated sign-in. No section means Unavailable."""
+        from saml2_sp.pep import subject_of, unavailable
+        if self._pep is None:
+            return unavailable("no pep section is configured")
+        return self._pep.decide(subject_of(login), access)
+
+    def decide_session(self, sessions, local_id, login, access):
+        """``decide`` for ``local_id``. A session that ended is denied without asking."""
+        from saml2_sp.pep import deny
+        if sessions is None or local_id is None or not sessions.contains(local_id):
+            return deny("no signed-in session")
+        return self.decide(login, access)
 
     @property
     def idp(self):

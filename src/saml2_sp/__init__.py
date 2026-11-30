@@ -33,3 +33,22 @@ __all__ = [
     "subject_of",
     "tracked_from",
 ]
+
+_PEP_EXPORTS = {
+    "Access",
+    "Decision",
+    "EventStream",
+    "Mode",
+    "Obligation",
+    "Pep",
+    "PepConfig",
+    "Subject",
+    "POLICIES_CHANGED_EVENT",
+}
+
+
+def __getattr__(name: str):
+    if name in _PEP_EXPORTS:
+        module = __import__("iya_pep", fromlist=[name])
+        return getattr(module, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

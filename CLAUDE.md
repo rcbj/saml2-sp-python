@@ -4,7 +4,7 @@ Python service provider for SAML 2.0 Web Browser SSO, plus a Shared Signals poll
 
 ## Usage
 
-`ServiceProvider.from_file("saml.json")`, then `login(relay_state=...)` and `acs(method, url, body, request_id=...)`. JSON keys match the Node configuration (`entityId`, `acsUrl`, `privateKey`, `certificate`, `idpMetadata`, bindings, `signals`, `ssf`). Methods on the Python API are snake_case (`from_file`, `login`, `acs`, `resolve_config`, `read_config_file`, `post_form_html`).
+`ServiceProvider.from_file("saml.json")`, then `login(relay_state=...)` and `acs(method, url, body, request_id=...)`. JSON keys match the Node configuration (`entityId`, `acsUrl`, `privateKey`, `certificate`, `idpMetadata`, bindings, `signals`, `ssf`, `pep`). Methods on the Python API are snake_case (`from_file`, `login`, `acs`, `resolve_config`, `read_config_file`, `post_form_html`, `decide`, `decide_session`). A `pep` section is off unless present. A missing `mode` is `local`. `http_status()` is 200 only for a Permit, else 403. The engine is `iya_pep`, imported, not vendored. [docs/remote-pep.md](docs/remote-pep.md).
 
 `signals` omitted or `true` keeps the receiver available and is omitted from the resolved configuration. `false` does not start a receiver and does not require transmitter metadata, and the resolved configuration includes `signals: false`. A non-boolean raises `signals must be true or false`. The flag does not change the AuthnRequest: SAML does not send OAuth scopes.
 
@@ -16,13 +16,13 @@ Request bindings are `redirect` and `post`. Response bindings are `post`, `redir
 docker build --target test .
 ```
 
-The `test` stage runs `pip install --no-cache-dir ".[dev]" && pytest` in `python:3.11-slim`. GitHub Actions uses that command. Do not run pytest on the host. The demo image does not run the suite.
+The `test` stage installs `iya-pep` from `https://github.com/rcbj/iya-pep-python` branch `develop` (one fetch, not retried), then `pip install --no-cache-dir ".[dev]" && pytest` in `python:3.11-slim`. GitHub Actions uses that image. Do not run pytest on the host. Do not add `iya-pep` to `pyproject.toml`. The demo image installs the same package and does not run the suite.
 
-Signatures and decryption are real (`cryptography`, `lxml` exclusive canonicalization). The stub identity provider is in `tests/stub_idp.py`. The stub tests do not start iya-sts. `python3 scripts/live_iya_sts.py` does: it runs the install script in a scratch copy of this checkout (writing the `idpCa` chain), then builds the demo image (which carries the chain), starts it with no CA mount, signs the demo in and checks credential-change and session-revoked on `GET /live-status`. The nightly workflow runs the unit suite and that script once every 24 hours. Neither binds port 3000, 8081 or 18481-18495; the live defaults are 18546 and 18646. `tests/test_trust_chain.py`: the install script writes the whole chain to `idpCa`'s path every run, and the library trusts an HTTPS IdP through that file.
+Signatures and decryption are real (`cryptography`, `lxml` exclusive canonicalization). The stub identity provider is in `tests/stub_idp.py`. The stub tests do not start iya-sts. `tests/test_pep.py` covers the SAML wiring without the engine and, when `iya_pep` is installed, a stub PDP and `src/authzen/cases.json`. `python3 scripts/live_iya_sts.py` starts iya-sts: it runs the install script in a scratch copy of this checkout (writing the `idpCa` chain), then builds the demo image (which carries the chain), starts it with no CA mount, signs the demo in and checks credential-change and session-revoked on `GET /live-status`. `--pep` also checks central mode, `/attribute-protected` and `/orders/42`, a denied `attr1`, local mode, and a policy change on the signal stream. `scripts/live_authzen.py` (ports 18518 and 18618) and `scripts/live_ui.py` (ports 18519 and 18619) are the AuthZEN and browser checks. The nightly workflow runs the unit suite and `live_iya_sts.py` without `--pep` once every 24 hours. None of them binds port 3000, 8081 or 18481-18495; the live defaults are 18546 and 18646. `tests/test_trust_chain.py`: the install script writes the whole chain to `idpCa`'s path every run, and the library trusts an HTTPS IdP through that file.
 
 ## Layout
 
-`src/saml2_sp/` library, `src/saml2_sp/ssf/` receiver, `tests/`, `demo/app.py`, `scripts/configure_iya_sts.py`, `scripts/trust_chain.py`, `Dockerfile`, `docker-compose.yml`. The image name is `saml2-sp-python-demo`. Compose uses `network_mode: host`, service `saml-demo`, and `ENV PORT=3000` in the image. The health check is `http://127.0.0.1:${PORT}/healthz`.
+`src/saml2_sp/` library, `src/saml2_sp/ssf/` receiver, `src/saml2_sp/pep.py`, `src/authzen/`, `tests/`, `demo/app.py`, `docs/remote-pep.md`, `scripts/configure_iya_sts.py`, `scripts/trust_chain.py`, `scripts/live_iya_sts.py`, `scripts/live_authzen.py`, `scripts/live_ui.py`, `Dockerfile`, `docker-compose.yml`. The image name is `saml2-sp-python-demo`. Compose uses `network_mode: host`, service `saml-demo`, and `ENV PORT=3000` in the image. The health check is `http://127.0.0.1:${PORT}/healthz`.
 
 ## The iya-sts trust chain (`idpCa`)
 
@@ -38,10 +38,34 @@ The demo image build copies that file into the image at `/app/demo/generated/idp
 
 The mechanism is `COPY demo demo` plus `.dockerignore`'s `demo/generated/*` and `!demo/generated/idp-ca.pem`. Do not replace it with a COPY that names the file or globs for it: when the file is absent, both BuildKit and the classic builder fail. A directory COPY of `demo/` (which always exists) succeeds in both. `python scripts/trust_chain.py --config demo/saml.json --idp <iya-sts URL>` refreshes the file by hand.
 
+## Credentials
+
+The README's [Credentials](README.md#credentials) section is the list. No value appears there.
+
+### The application's own credentials
+
+The SP key pair is RSA-3072, 1095 days, `saml2-sp generate-keys`, `demo/generated/sp.key` and `sp.crt`. The Shared Signals client certificate is EC P-256, issued by `issue-tls-client-certificate`, `ssf.clientKey` and `ssf.clientCertificate` (`demo/generated/ssf-client.key`, mode 0600, and `ssf-client.crt`). Without that pair the demo presents the SP key pair. The test user's password goes to `demo/generated/<user>.password` (0600). The demo session key HMACs the `aset` cookie and stays in memory.
+
+### The embedded PEP's credentials
+
+The service account is `pep-saml-demo` (`--pep-name`), no password, group `remote-peps`. The PEP key is EC P-256, `pep.assertionKey` → `demo/generated/pep-key.pem` (0600, out of the image). Its thumbprint must differ from `privateKey` and from `ssf.clientKey`.
+
+### Install-time only
+
+`ADMIN_API_CLIENT_SECRET` or `STS_ADMIN_API_CLIENT_SECRET` mints the management token. Defining `attr1` uses `admin:read admin:security` for that call. The one-time password that opens the issued SSF client key is not stored and not printed.
+
+### Trust material
+
+`idpCa` → `demo/generated/idp-ca.pem` is the listener CA chain and the PEP's default `tlsCa`. The transmitter JWKS verifies Security Event Tokens, including `pep-policies-changed`.
+
+### Development and product iya-sts
+
+The PEP's credential is a certified key and a DPoP-bound token in both. The receiver's realm-issued TLS client certificate is checked the same way.
+
 ## Demo
 
-`docker compose up --build`. `GET /healthz` is `200` with body `ok`. Pages: sign-in, `/login` (redirect or POST form), `/saml/acs`, logout of one account or every account, metadata, and per-account Shared Signals events. `GET /live-status` does not need an account id. It is JSON: `signedIn` is true when any local account session exists, plus `subject`, the receiver state, and accepted events (`type` and `jti` only). Loopback entityID and assertion-consumer URLs follow `PORT`. Other hosts stay as written. `PUBLIC_URL` or `--public-url` replaces the origin and keeps the path. The default `http://localhost:3000` is not an explicit public URL. `demo/saml.json` uses `file:` placeholders and omits `signals`. Do not commit `demo/generated/`. The live script and the nightly workflow never bind port 3000 or 8081.
+`docker compose up --build`. `GET /healthz` is `200` with body `ok`. Pages: sign-in, `/login` (redirect or POST form), `/saml/acs`, logout of one account or every account, metadata, and per-account Shared Signals events. With a `pep` section the signed-in page has a Policy enforcement tab and the demo protects `GET /attribute-protected` (`attr1` is `abc123`) and `/orders/<id>` (a sign-in with an `acr`; any other method is `write`). No sign-in is 401. After that the status is `http_status()`: 200 on a Permit, 403 on a Deny or any failure. The subject shown is the username, else the NameID. `GET /live-status` does not need an account id. It is JSON: `signedIn` is true when any local account session exists, plus `subject`, the receiver state, accepted events (`type` and `jti` only), and `pep` when the file has a `pep` section. `GET /pep-status` is the same status as JSON and is 401 without a sign-in. Loopback entityID and assertion-consumer URLs follow `PORT`. Other hosts stay as written. `PUBLIC_URL` or `--public-url` replaces the origin and keeps the path. The default `http://localhost:3000` is not an explicit public URL. `demo/saml.json` uses `file:` placeholders and omits `signals`. `scripts/configure_iya_sts.py --pep` writes the section. Do not commit `demo/generated/`. The live script and the nightly workflow never bind port 3000 or 8081.
 
 ## Signals
 
-With an `ssf` block and without `"signals": false`, the demo starts one poll receiver on the service provider's certificate (mutual TLS). `scripts/configure_iya_sts.py` registers the SP metadata, pins AES-256-GCM / RSA-OAEP, turns on multiple accounts, and, unless signals are off, grants `ssf.manage`. The container `PORT` wins over the shell `PORT` at registration.
+With an `ssf` block and without `"signals": false`, the demo starts one poll receiver. It presents `ssf.clientCertificate` and `ssf.clientKey` when both are set, and otherwise the service provider's certificate (mutual TLS). `scripts/configure_iya_sts.py` registers the SP metadata, pins AES-256-GCM / RSA-OAEP, turns on multiple accounts, and, unless signals are off, grants `ssf.manage` and asks the realm for that TLS client certificate. `--pep` adds the PEP's account, key, the catalogue row `subject.acr` → `urn:example:acr`, and the application's own policy. The container `PORT` wins over the shell `PORT` at registration. The receiver adds the application subject `{"format":"opaque","id":<application>}` at start and never removes it. Add and Remove Subject are on unless `ssf.addSubjects` is false.

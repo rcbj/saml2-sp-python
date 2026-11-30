@@ -41,26 +41,85 @@ receiver.start()
 
 The receiver discovers the transmitter, keeps one poll stream (`urn:ietf:rfc:8936`), and verifies each Security Event Token against the published JWKS. By default a session ends on `session-revoked`, `account-disabled`, `account-purged`, `credential-compromise`, and `sessions-revoked`.
 
+## Remote PEP
+
+A `pep` section builds an embedded PEP from [`iya-pep`](https://github.com/rcbj/iya-pep-python) after the identity provider's metadata is read. The section is off unless present. A missing `mode` is `local`. `http_status()` is 200 for a Permit and 403 for a Deny and for Unavailable. The subject's id is `SamlLogin.username()`, else the NameID. `decide_session` denies an untracked or expired session without asking the engine. The receiver asks the stream for `pep-policies-changed` when the PEP wants events, tells the PEP whether the stream is up, and adds the application as an opaque subject it never removes. [docs/remote-pep.md](docs/remote-pep.md) is the full guide.
+
+```bash
+docker compose build
+docker run --rm --network host --user "$(id -u):$(id -g)" \
+  -v "$PWD/demo:/app/demo" -e ADMIN_API_CLIENT_SECRET -e IYA_STS_URL \
+  saml2-sp-python-demo python3 scripts/configure_iya_sts.py --pep local
+docker compose up --build
+```
+
+`--pep` with no mode is `local`. `--pep central` switches the mode and keeps the account, the key (`demo/generated/pep-key.pem`, 0600) and the application's own policy. The realm root is not changed. `GET /orders/42` is allowed when the sign-in carried an AuthnContextClassRef. Any other method on that order is denied. `GET /attribute-protected` is allowed when the directory attribute `attr1` is `abc123`.
+
+## Credentials
+
+Every key, certificate and secret the demo and its install script use, with who makes each one, where it is kept, and what it proves. No value appears here. Paths under `demo/generated/` are relative to the checkout. That directory is never committed, and only `idp-ca.pem` from it goes into the demo image.
+
+### The application's own credentials
+
+| Credential | Type | Made or issued by | Where it lives | Used for | How iya-sts learns of it | Rotation |
+|---|---|---|---|---|---|---|
+| SP key pair | RSA-3072 key (the CLI default), self-signed certificate valid 1095 days, subject `CN=` the entity host or `saml2-sp service provider` | `saml2-sp generate-keys`, run by the install script inside the demo image | `privateKey` → `demo/generated/sp.key` (0600), `certificate` → `demo/generated/sp.crt` | Signing the AuthnRequest and the `ArtifactResolve`; decrypting the encrypted assertion (AES-256-GCM, the key wrapped with RSA-OAEP) | In the SP metadata the install script registers | Replace the files with `--force` and register the new metadata before the next sign-in. This script has no `--new-sp-keys` |
+| Shared Signals client certificate | EC P-256 key and a certificate from the realm's TLS client Issuing CA, named `urn:sts:application:<entityID>` | iya-sts: `/admin-api/applications/issue-tls-client-certificate` (`keyAlg` `ec-p256`). The key comes back once, encrypted, and the script opens it with `openssl pkey -passin env:` | `ssf.clientKey` → `demo/generated/ssf-client.key` (0600, never printed), `ssf.clientCertificate` → `demo/generated/ssf-client.crt` | Mutual TLS for the receiver's calls to `/ssf/*` | iya-sts issued it and lists it on the application. Nothing is added to the process-wide client-certificate truststore | Kept while the application's page lists it valid. Otherwise the next run issues a new one |
+| Fallback for Shared Signals | The SP key pair | — | — | Without `ssf.clientCertificate` and `ssf.clientKey`, the demo presents the SP key pair | The install script removes an anchor and stored copy an earlier run added | — |
+| Test user's password | Password | `$SAML_DEMO_USER_PASSWORD`, or iya-sts generates one when the user is created | Generated: beside the key pair, `demo/generated/<user>.password` (created 0600). Only the path is printed | Signing in to the demo as `saml-demo-user` | iya-sts holds the user | Set `SAML_DEMO_USER_PASSWORD` and run the script again |
+| Demo session key | Random bytes, or `$SESSION_SECRET` | The demo, at start | In memory | HMAC on the demo's `aset` cookie | iya-sts never sees it | A restart makes a new one, unless `SESSION_SECRET` is set |
+
+### The embedded PEP's credentials
+
+| Credential | Type | Made or issued by | Where it lives | Used for | Rotation |
+|---|---|---|---|---|---|
+| Service account `pep-saml-demo` (`--pep-name`) | A directory account with no password, owned by `admin-write`, in the group `remote-peps` | The install script (`/admin-api/users/create` when unknown; `/admin-api/groups/add-member`) | iya-sts | The PEP's identity. Its key is bound to it, and through it to the application (the entityID) | Delete it in iya-sts and run the script again |
+| PEP key | EC P-256 key | `openssl genpkey` in the install script, only when the file is missing | `pep.assertionKey` → `demo/generated/pep-key.pem` (0600, never printed, kept out of the image) | The PEP's RFC 7523 self-assertion and each DPoP proof | Certified by `/admin-api/xacml/issue-pep-credential` when the key or the account is new. Otherwise `/admin-api/xacml/set-pep-application` binds the kept key. Delete the file and run the script again for a new key |
+
+`ServiceProvider` refuses a PEP key whose JWK thumbprint equals `privateKey` or `ssf.clientKey`. `SignalsReceiver.start` refuses when the TLS client key it presents is that same key.
+
+### Install-time only
+
+| Credential | Type | Where it lives | Used for |
+|---|---|---|---|
+| Management client secret | `ADMIN_API_CLIENT_SECRET` or `STS_ADMIN_API_CLIENT_SECRET` | The environment, never a file this script writes | Minting the token for `/admin-api`. Defining `attr1` uses a separate token with `admin:read admin:security` for that call alone |
+| One-time key password | Random, for the issued SSF client key and not stored | Passed to `openssl` through the environment | Opening the encrypted PKCS#8 once. It is never printed |
+
+### Trust material
+
+| Material | Where it lives | Used for |
+|---|---|---|
+| iya-sts listener CA chain | `idpCa` → `demo/generated/idp-ca.pem` (the one generated file the image copies in) | TLS to iya-sts for metadata, artifact resolution, Shared Signals and the PEP (`tlsCa` defaults to this PEM) |
+| Transmitter JWKS | Fetched, not stored | Verifying Security Event Tokens, including `pep-policies-changed` |
+
+### Development and product iya-sts
+
+The PEP's credential is the same in both: a certified key and a DPoP-bound token. The receiver's realm-issued TLS client certificate is checked the same way. The install script's `--idp` is the realm URL (`https://host/realm/<id>` or the default realm).
+
 ## Tests
 
 ```bash
 docker build --target test .
 ```
 
-The suite runs in a container.
+The suite runs in a container. The `test` stage installs `iya-pep` from `https://github.com/rcbj/iya-pep-python` branch `develop` before pytest. That fetch is not retried. `iya-pep` is not a PyPI dependency.
 
-The tests sign, encrypt, and decrypt with `cryptography` and exclusive canonicalization from `lxml`. They include a stub identity provider and a stub transmitter. Those stub tests do not start iya-sts.
+The tests sign, encrypt, and decrypt with `cryptography` and exclusive canonicalization from `lxml`. They include a stub identity provider, a stub transmitter, and a stub PDP for the embedded PEP. Those stub tests do not start iya-sts.
 
-`python3 scripts/live_iya_sts.py` is the live half. It starts the latest main branch of iya-sts in memory mode with persistence and clustering off when `IYA_STS_URL` is unset, runs the install script in a scratch copy of this checkout (which registers the demo and writes the `idpCa` chain), then builds this demo image from it, checks the image carries the chain and no key, starts the demo with no CA mount, signs in, and requires a credential-change event and a session-revoked event on `GET /live-status`. The second event ends the local session. It uses two high ports (defaults 18546 and 18646, `LIVE_STS_PORT` and `LIVE_DEMO_PORT`) and never binds 3000, 8081 or 18481-18495. The nightly workflow runs the unit suite and this script once every 24 hours.
+`python3 scripts/live_iya_sts.py` is the live half. It starts the latest main branch of iya-sts in memory mode with persistence and clustering off when `IYA_STS_URL` is unset, runs the install script in a scratch copy of this checkout (which registers the demo and writes the `idpCa` chain), then builds this demo image from it, checks the image carries the chain and no key, starts the demo with no CA mount, signs in, and requires a credential-change event and a session-revoked event on `GET /live-status`. The second event ends the local session. `--pep` (or `LIVE_PEP=1`) also checks central mode, both protected pages, a user whose `attr1` is not `abc123`, then the same pages with a local PEP, and a policy change carried by the signal stream. It uses two high ports (defaults 18546 and 18646, `LIVE_STS_PORT` and `LIVE_DEMO_PORT`) and never binds 3000, 8081 or 18481-18495. `python3 scripts/live_authzen.py` compares central and local against `src/authzen/cases.json` (ports 18518 and 18618). `python3 scripts/live_ui.py` signs in through a headless browser (ports 18519 and 18619). The nightly workflow runs the unit suite and `live_iya_sts.py` without `--pep` once every 24 hours.
 
 ## Layout
 
-- `src/saml2_sp/` the library (`ServiceProvider`, metadata, bindings, signatures, encryption, the replay cache, `ssf/`)
+- `src/saml2_sp/` the library (`ServiceProvider`, metadata, bindings, signatures, encryption, the replay cache, `ssf/`, `pep.py`)
+- `src/authzen/` the AuthZEN case table and the policies it decides
 - `tests/` pytest, including the stub identity provider
 - `demo/` the stdlib `http.server` application
-- `scripts/configure_iya_sts.py` registers that demo with iya-sts and writes the listener CA trust chain to the file `idpCa` names. A password iya-sts generates for the test user is never printed: it goes to `demo/generated/<user>.password`, mode 0600, and only the path is printed
+- `docs/remote-pep.md` how to embed the PEP
+- `scripts/configure_iya_sts.py` registers that demo with iya-sts and writes the listener CA trust chain to the file `idpCa` names. `--pep` adds the PEP. A password iya-sts generates for the test user is never printed: it goes to `demo/generated/<user>.password`, mode 0600, and only the path is printed
 - `scripts/trust_chain.py` holds `save_trust_chain()` and refreshes that file
-- `scripts/live_iya_sts.py` signs the demo in to iya-sts and checks `GET /live-status`
+- `scripts/live_iya_sts.py` signs the demo in to iya-sts and checks `GET /live-status`. `--pep` checks both protected pages and a policy change
+- `scripts/live_authzen.py` and `scripts/authzen_phase.py` compare central and local against the case table
+- `scripts/live_ui.py` and `scripts/ui_browser.py` sign in through a headless browser
 - `.github/workflows/nightly.yml` runs the unit suite and the live script once every 24 hours
 - `Dockerfile` and `docker-compose.yml` run the demo (`network_mode: host`, `PORT` defaults to 3000)
 
@@ -82,12 +141,12 @@ The mechanism is `COPY demo demo` plus `.dockerignore`'s `demo/generated/*` and 
 docker compose up --build
 ```
 
-`PORT` defaults to 3000. `GET /healthz` returns `200` and the body `ok` even when the identity provider metadata is not on disk yet. The home page offers sign-in. `/login` answers a signed AuthnRequest (redirect, or a POST form). `/saml/acs` is the assertion consumer. `/saml/metadata` is this service provider's metadata. `GET /live-status` does not need an account id. It is JSON: `signedIn` (true when any local account session exists), `subject`, the receiver state, and the Shared Signals events this process has accepted (`type` and `jti` only). A loopback `entityId` and assertion consumer URL follow `PORT`. Any other host stays as written. `PUBLIC_URL` or `--public-url` replaces the origin and keeps the path; the default `http://localhost:3000` is not treated as an explicit public URL. The live script never binds port 3000 or 8081.
+`PORT` defaults to 3000. `GET /healthz` returns `200` and the body `ok` even when the identity provider metadata is not on disk yet. The home page offers sign-in. `/login` answers a signed AuthnRequest (redirect, or a POST form). `/saml/acs` is the assertion consumer. `/saml/metadata` is this service provider's metadata. With a `pep` section, `GET /attribute-protected` and `/orders/<id>` are decided by the PEP: 401 signed out, then 200 on a Permit and 403 on a Deny or any failure. The signed-in page shows the username and a Policy enforcement tab. `GET /live-status` does not need an account id. It is JSON: `signedIn` (true when any local account session exists), `subject` (the username, else the NameID), the receiver state, the Shared Signals events this process has accepted (`type` and `jti` only), and `pep` when the file has a `pep` section. A loopback `entityId` and assertion consumer URL follow `PORT`. Any other host stays as written. `PUBLIC_URL` or `--public-url` replaces the origin and keeps the path; the default `http://localhost:3000` is not treated as an explicit public URL. The live script never binds port 3000 or 8081.
 
 `demo/saml.json` points at `file:` paths under `demo/generated/` and does not contain a key. Generate the key pair and, against a running iya-sts, register the application with:
 
 ```bash
-python scripts/configure_iya_sts.py
+python scripts/configure_iya_sts.py --pep
 ```
 
-The container's `PORT` wins over the shell's `PORT` when that script chooses the entityID and assertion consumer URL. The shipped demo leaves `signals` unset, so the receiver stays on when `ssf.transmitter` is set.
+The container's `PORT` wins over the shell's `PORT` when that script chooses the entityID and assertion consumer URL. The shipped demo leaves `signals` unset, so the receiver stays on when `ssf.transmitter` is set. `--pep` writes the `pep` section. Rebuild the image after that, and mount `demo/generated` so the PEP key and the Shared Signals client key stay out of the image.
