@@ -9,14 +9,9 @@ the PEP's subject. The engine is not vendored: ``import iya_pep``.
 
 from __future__ import annotations
 
-import base64
-import hashlib
 import os
 
-from cryptography.hazmat.primitives.asymmetric import ec, rsa
-
 from saml2_sp.errors import SamlError
-from saml2_sp.x509util import load_private_key
 
 # Attributes read as ``amr``, in order. The Microsoft claim is AD FS.
 AMR_ATTRIBUTES = (
@@ -392,72 +387,12 @@ def _status_value(name: str, value):
 
 
 def same_thumbprint(pem: str | None, thumbprint: str | None) -> bool:
-    """True when ``pem``'s JWK thumbprint (RFC 7638) is ``thumbprint``."""
+    """True when ``pem``'s JWK thumbprint (RFC 7638) is ``thumbprint``.
+
+    The thumbprint is the package's ``iya_pep.pem_thumbprint``, the helper
+    Rust's library calls; a key it cannot read (None) is not the PEP's key.
+    """
     if not pem or not thumbprint:
         return False
-    package = _package_thumbprint(pem)
-    if package and package == thumbprint:
-        return True
-    local = _jwk_thumbprint(pem)
-    return bool(local) and local == thumbprint
-
-
-def _package_thumbprint(pem: str) -> str | None:
-    try:
-        iya = _engine()
-    except ImportError:
-        return None
-    modules = [iya, getattr(iya, "key", None)]
-    for module in modules:
-        if module is None:
-            continue
-        for name in ("pem_thumbprint", "pemThumbprint"):
-            fn = getattr(module, name, None)
-            if callable(fn):
-                try:
-                    found = fn(pem)
-                except Exception:
-                    found = None
-                if found:
-                    return found
-        signing = getattr(module, "SigningKey", None)
-        if signing is not None:
-            for name in ("pem_thumbprint", "pemThumbprint"):
-                fn = getattr(signing, name, None)
-                if callable(fn):
-                    try:
-                        found = fn(pem)
-                    except Exception:
-                        found = None
-                    if found:
-                        return found
-    return None
-
-
-def _b64(data: bytes) -> str:
-    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
-
-
-def _unsigned(value: int) -> bytes:
-    length = max(1, (value.bit_length() + 7) // 8)
-    return value.to_bytes(length, "big")
-
-
-def _jwk_thumbprint(pem: str) -> str | None:
-    try:
-        key = load_private_key(pem)
-    except Exception:
-        return None
-    if isinstance(key, rsa.RSAPrivateKey):
-        numbers = key.public_key().public_numbers()
-        canonical = '{"e":"%s","kty":"RSA","n":"%s"}' % (_b64(_unsigned(numbers.e)), _b64(_unsigned(numbers.n)))
-    elif isinstance(key, ec.EllipticCurvePrivateKey):
-        numbers = key.public_key().public_numbers()
-        size = (key.curve.key_size + 7) // 8
-        canonical = '{"crv":"P-256","kty":"EC","x":"%s","y":"%s"}' % (
-            _b64(numbers.x.to_bytes(size, "big")),
-            _b64(numbers.y.to_bytes(size, "big")),
-        )
-    else:
-        return None
-    return _b64(hashlib.sha256(canonical.encode("utf-8")).digest())
+    own = _engine().pem_thumbprint(pem)
+    return bool(own) and own == thumbprint
