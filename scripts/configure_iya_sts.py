@@ -52,6 +52,9 @@ SSF_CLIENT_KEY = "generated/ssf-client.key"
 SSF_CLIENT_CERT = "generated/ssf-client.crt"
 SSF_CLIENT_LABEL = "saml2-sp demo SSF"
 RETIRED_SP_CERTS = "generated/retired-sp-certificates.txt"
+# The SP certificate's subject: CN=<this>, O=saml2-sp, with the entityID as a
+# subjectAltName URI (never CN=localhost).
+SP_CERT_CN = "saml2-sp-python demo SP"
 PEP_MODES = ("central", "local")
 PEP_NAME = "pep-saml-demo"
 PEP_KEY = "generated/pep-key.pem"
@@ -101,7 +104,7 @@ def usage() -> str:
     return """Usage: python scripts/configure_iya_sts.py [--config path] [--idp url] [--public-url url]
                                         [--test-user name | --no-test-user]
                                         [--pep [local|central]] [--pep-name name]
-                                        [--dry-run]
+                                        [--new-sp-keys] [--dry-run]
 
   --config        The demo's SAML configuration (default: demo/saml.json)
   --idp           iya-sts's base URL; the realm's, e.g. https://host/realm/acme, for a trust realm
@@ -120,6 +123,11 @@ def usage() -> str:
                   binding, the catalogue row, the demo application's own policy (enforced), and the
                   `pep` section in the configuration. Safe to run again; the mode is switched.
   --pep-name      The PEP's service account (default: pep-saml-demo).
+  --new-sp-keys   Replace the SP key pair (signing and encryption) with a new one named
+                  CN=saml2-sp-python demo SP, O=saml2-sp, URI:<entityID>, and register the new
+                  metadata. The old certificate's fingerprint is kept in
+                  generated/retired-sp-certificates.txt so its trust anchor and stored copy are
+                  taken off iya-sts.
 
 With an ssf block (signals on), the Shared Signals receiver authenticates to iya-sts's /ssf/*
 with a TLS client certificate the realm issues the application (issue-tls-client-certificate,
@@ -214,6 +222,7 @@ def parse_args(argv: list[str], env: dict | None = None) -> Args:
         help=False,
         pep=None,
         pep_name=PEP_NAME,
+        new_sp_keys=False,
     )
     index = 0
     while index < len(argv):
@@ -248,6 +257,8 @@ def parse_args(argv: list[str], env: dict | None = None) -> Args:
             out.pep = mode
         elif arg == "--pep-name":
             out.pep_name = value().strip()
+        elif arg == "--new-sp-keys":
+            out.new_sp_keys = True
         else:
             raise SystemExit(f"Unknown argument {arg}\n{usage()}")
         index += 1
@@ -308,6 +319,10 @@ def files_of(config_path: str) -> DemoFiles:
 def metadata_for(config_path: str, entity_id: str, acs_url: str) -> str:
     raw = json.loads(Path(config_path).read_text(encoding="utf-8"))
     raw.pop("idpCa", None)
+    # The metadata carries the SAML key pair only: ssf.clientCertificate and
+    # ssf.clientKey may not exist yet, since the realm issues them later in
+    # this run.
+    raw.pop("ssf", None)
     raw["entityId"] = entity_id
     raw["acsUrl"] = acs_url
     try:
@@ -561,7 +576,9 @@ def main(argv: list[str] | None = None) -> None:
     origin, base = realm["origin"], realm["base"]
     if args.dry_run:
         xml = "<the SP metadata from the configuration>" if Path(files.cert).exists() else "<the SP metadata, once the key pair exists>"
-        if not Path(files.key).exists():
+        if args.new_sp_keys and (Path(files.key).exists() or Path(files.cert).exists()):
+            print(f"# would replace the key pair {files.key}, {files.cert} (--new-sp-keys), keeping the old fingerprint in {RETIRED_SP_CERTS}")
+        elif not Path(files.key).exists():
             print(f"# would generate the key pair {files.key}, {files.cert}")
         if files.idp_ca:
             print(f"# would save {origin}'s listener CA trust chain to {files.idp_ca}")
@@ -573,9 +590,13 @@ def main(argv: list[str] | None = None) -> None:
             for line in pep_plan(files, base, args.pep_name, args.pep):
                 print(line)
         return
-    if not Path(files.key).exists() and not Path(files.cert).exists():
+    if args.new_sp_keys and (Path(files.key).exists() or Path(files.cert).exists()):
+        retire_current_sp_certificate(args.config, files.cert)
+        print(f"Replacing the SP key pair (--new-sp-keys); the old certificate's fingerprint is kept in {RETIRED_SP_CERTS}.")
+        _generate_keys(args.config, files.entity_id, force=True)
+    elif not Path(files.key).exists() and not Path(files.cert).exists():
         print("No key pair yet; generating one.")
-        _generate_keys(args.config)
+        _generate_keys(args.config, files.entity_id)
     ca = None
     if files.idp_ca:
         try:
@@ -810,6 +831,21 @@ def issue_ssf_client_certificate(api, get, files: DemoFiles, config_path: str, d
     return True
 
 
+def retire_current_sp_certificate(config_path: str, cert_path: str) -> None:
+    """--new-sp-keys: remember the certificate being replaced, so its anchor is taken off."""
+    if not Path(cert_path).exists():
+        return
+    fingerprint = certificate_sha256(Path(cert_path).read_text(encoding="utf-8"))
+    if not fingerprint:
+        return
+    retired_file = Path(config_path).resolve().parent / RETIRED_SP_CERTS
+    retired_file.parent.mkdir(parents=True, exist_ok=True)
+    lines = retired_file.read_text(encoding="utf-8").splitlines() if retired_file.exists() else []
+    if fingerprint not in lines:
+        lines.append(fingerprint)
+    retired_file.write_text("".join(f"{line}\n" for line in lines), encoding="utf-8")
+
+
 def retire_sp_trust(call, files: DemoFiles, config_path: str) -> list[str]:
     retired_file = Path(config_path).resolve().parent / RETIRED_SP_CERTS
     prints = [line.strip() for line in (retired_file.read_text(encoding="utf-8").splitlines() if retired_file.exists() else []) if line.strip()]
@@ -960,10 +996,15 @@ def setup_pep(api, get, files: DemoFiles, config_path: str, name: str, mode: str
     print(f"Wrote a {mode} pep section into {config_path}.")
 
 
-def _generate_keys(config_path: str) -> None:
+def _generate_keys(config_path: str, entity_id: str = "", force: bool = False) -> None:
+    args = ["generate-keys", "--config", config_path, "--cn", SP_CERT_CN]
+    if entity_id:
+        args += ["--entity-id", entity_id]
+    if force:
+        args.append("--force")
     try:
         from saml2_sp.cli import main as cli_main
-        cli_main(["generate-keys", "--config", config_path])
+        cli_main(args)
         return
     except ImportError:
         pass

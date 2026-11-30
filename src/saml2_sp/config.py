@@ -30,6 +30,31 @@ class ResolvedConfig:
     def __contains__(self, key: object) -> bool:
         return key in self.__dict__
 
+    def ssf_tls(self) -> dict:
+        """The TLS options for the Shared Signals receiver's calls to the
+        transmitter, as ``SignalsReceiver(tls=...)`` takes them.
+
+        Its own client certificate and key (``ssf.clientCertificate`` and
+        ``ssf.clientKey``, e.g. one the identity provider's realm issued to
+        the application), else this service provider's key pair, which also
+        signs AuthnRequests and decrypts assertions. ``idpCa`` is the trust
+        anchor either way. As Rust's ``Config::ssf_tls``.
+        """
+        cert = getattr(self, "ssf_client_certificate", None)
+        key = getattr(self, "ssf_client_key", None)
+        if not cert or not key:
+            cert = getattr(self, "certificate_pem", None)
+            key = getattr(self, "private_key_pem", None)
+        tls: dict = {"cert": cert, "key": key}
+        ca = getattr(self, "idp_ca", None)
+        if ca:
+            tls["ca"] = ca
+        return tls
+
+    def ssf_client_is_separate(self) -> bool:
+        """Whether the receiver has a TLS client identity of its own rather than the SP key pair."""
+        return bool(getattr(self, "ssf_client_certificate", None) and getattr(self, "ssf_client_key", None))
+
 
 def _expand(value: str) -> str:
     seen = 0

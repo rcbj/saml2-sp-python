@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: MIT
 """The embedded PEP's SAML wiring. Nothing here starts iya-sts.
 
-The stub PDP and the AuthZEN table need the iya-pep package. Without it those
-tests are skipped. The wiring tests do not.
+The stub PDP and the AuthZEN table need the iya-pep package, the optional
+``pep`` extra. The test image installs it from requirements-pep.txt, and these
+tests import it outright, so none of them is skipped.
 """
 
 from __future__ import annotations
@@ -436,7 +437,6 @@ def test_a_protected_page_is_401_without_a_sign_in():
 
 
 def test_subject_id_is_the_username_else_the_name_id():
-    pytest.importorskip("iya_pep")
     login = SamlLogin()
     login.name_id = "transient-handle"
     login.attributes = {"mail": ["a@b.test"], "amr": ["pwd"]}
@@ -455,7 +455,6 @@ def test_subject_id_is_the_username_else_the_name_id():
 
 
 def test_the_pep_key_must_differ_from_the_sp_key_and_the_receiver_key(tmp_path):
-    pytest.importorskip("iya_pep")
     from saml2_sp.pep import build
     from saml2_sp.x509util import create_self_signed_key_pair
 
@@ -474,23 +473,67 @@ def test_the_key_comparison_uses_the_package_thumbprint_helper(monkeypatch):
 
     import saml2_sp.pep as pep_module
 
-    # The library keeps no thumbprint code of its own.
+    # The library keeps no thumbprint code of its own: it builds the public
+    # JWK and asks the package, as Rust's does with rsa_jwk.
     assert not hasattr(pep_module, "_jwk_thumbprint")
     assert not hasattr(pep_module, "_package_thumbprint")
     seen = []
 
-    def helper(pem):
-        seen.append(pem)
+    def helper(jwk):
+        seen.append(jwk)
         return "thumb"
 
-    monkeypatch.setattr(iya_pep, "pem_thumbprint", helper)
+    monkeypatch.setattr(iya_pep, "jwk_thumbprint", helper)
     assert pep_module.same_thumbprint(SP_KEY, "thumb") is True
     assert pep_module.same_thumbprint(SP_KEY, "other") is False
-    assert seen == [SP_KEY, SP_KEY]
+    assert [jwk["kty"] for jwk in seen] == ["RSA", "RSA"]
+
+
+def test_the_key_comparison_fails_closed(monkeypatch):
+    import iya_pep
+
+    import saml2_sp.pep as pep_module
+
+    for empty in ("", None):
+        with pytest.raises(SamlError, match="thumbprint could not be computed"):
+            pep_module.same_thumbprint(SP_KEY, empty)
+    with pytest.raises(SamlError, match="could not be read"):
+        pep_module.same_thumbprint("-----BEGIN PRIVATE KEY-----\nnot a key\n-----END PRIVATE KEY-----\n", "thumb")
+    monkeypatch.setattr(iya_pep, "jwk_thumbprint", lambda jwk: None)
+    with pytest.raises(SamlError, match="could not be read"):
+        pep_module.same_thumbprint(SP_KEY, "thumb")
+
+
+def test_a_key_the_pep_could_not_use_is_still_compared():
+    from cryptography.hazmat.primitives import serialization
+
+    import saml2_sp.pep as pep_module
+
+    p384 = ec.generate_private_key(ec.SECP384R1()).private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()).decode()
+    jwk = pep_module.public_jwk(p384)
+    assert jwk["crv"] == "P-384" and len(jwk["x"]) == 64
+    assert pep_module.same_thumbprint(p384, "not-it") is False
+
+
+def test_a_pep_section_without_the_package_is_refused_at_load(monkeypatch):
+    # The package is an optional extra: a pep section without it is refused
+    # with how to install it, as Rust refuses one without its pep feature.
+    monkeypatch.setitem(sys.modules, "iya_pep", None)
+    config = {
+        "entityId": SP_ENTITY, "acsUrl": ACS, "privateKey": SP_KEY, "certificate": SP_CERT,
+        "idpMetadata": idp_metadata(), "pep": {"name": "pep-test", "assertionKey": "/k.pem"},
+    }
+    with pytest.raises(SamlError) as caught:
+        resolve_config(config, None)
+    assert caught.value.code == "config"
+    assert "iya-pep package is not installed" in str(caught.value)
+    assert "saml2-sp[pep]" in str(caught.value)
+    del config["pep"]
+    assert resolve_config(config, None).entity_id == SP_ENTITY
 
 
 def test_local_mode_fails_closed_then_decides_in_process(tmp_path):
-    pytest.importorskip("iya_pep")
     server = _Pdp()
     provider = None
     try:
@@ -673,7 +716,6 @@ def _ask(provider, table: dict, case: dict):
 
 
 def test_the_table_decides_as_it_says_offline(tmp_path):
-    pytest.importorskip("iya_pep")
     table = json.loads((AUTHZEN / "cases.json").read_text(encoding="utf-8"))
     assert isinstance(table.get("cases"), list) and table["cases"]
     failures = []
@@ -726,3 +768,56 @@ def test_the_table_decides_as_it_says_offline(tmp_path):
             server.stop()
     assert run == len(table["cases"])
     assert not failures, str(len(failures)) + " of " + str(run) + " cases:\n" + "\n".join(failures)
+
+
+def test_attribute_protected_asks_read_whatever_the_method():
+    # As in Rust: the page is one attribute-gated read, so a POST asks read too.
+    sys.path.insert(0, str(ROOT))
+    import demo.app as demo
+
+    asked = []
+
+    class Recording(demo.Handler):
+        def log_message(self, fmt, *args) -> None:
+            return
+
+        def _protected(self, action, resource_type, resource_id) -> None:
+            asked.append((action, resource_type, resource_id))
+            self._send(200, "ok", {"content-type": "text/plain"})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Recording)
+    port = server.server_address[1]
+    if port in FORBIDDEN:
+        server.server_close()
+        pytest.skip(f"the demo landed on reserved port {port}")
+    thread = threading.Thread(target=server.serve_forever, name="saml-demo-read", daemon=True)
+    thread.start()
+    try:
+        urllib.request.urlopen(f"http://127.0.0.1:{port}/attribute-protected").read()
+        urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/attribute-protected", data=b"", method="POST")).read()
+        urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/orders/42", data=b"", method="POST")).read()
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert asked == [
+        ("read", "attribute-protected", "attr1"),
+        ("read", "attribute-protected", "attr1"),
+        ("write", "order", "42"),
+    ]
+
+
+def test_ssf_tls_is_the_receivers_own_identity_else_the_sp_key_pair():
+    from saml2_sp.x509util import create_self_signed_key_pair
+
+    base = {"entityId": SP_ENTITY, "acsUrl": ACS, "privateKey": SP_KEY, "certificate": SP_CERT, "idpMetadata": idp_metadata()}
+    plain = resolve_config(dict(base), None)
+    assert plain.ssf_tls() == {"cert": plain.certificate_pem, "key": plain.private_key_pem}
+    assert plain.ssf_client_is_separate() is False
+    ca = create_self_signed_key_pair("ca.test", 1, 2048).certificate_pem
+    client = create_self_signed_key_pair("client.test", 1, 2048)
+    own = resolve_config(dict(base, idpCa=ca, ssf={"transmitter": "https://idp.test", "clientCertificate": client.certificate_pem, "clientKey": client.private_key_pem}), None)
+    tls = own.ssf_tls()
+    assert tls["cert"].strip() == client.certificate_pem.strip()
+    assert tls["key"].strip() == client.private_key_pem.strip()
+    assert tls["ca"] == ca
+    assert own.ssf_client_is_separate() is True

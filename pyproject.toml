@@ -14,6 +14,9 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+# The embedded iya-sts PEP, optional as Rust's pep feature is. The exact
+# commit is pinned in requirements-pep.txt: PyPI refuses a git URL here.
+pep = ["iya-pep"]
 
 [project.scripts]
 saml2-sp = "saml2_sp.cli:main"
