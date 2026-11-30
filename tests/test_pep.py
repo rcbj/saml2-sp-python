@@ -469,6 +469,26 @@ def test_the_pep_key_must_differ_from_the_sp_key_and_the_receiver_key(tmp_path):
         build(section, "https://idp.test/saml2", SP_ENTITY, other, SP_KEY)
 
 
+def test_the_key_comparison_uses_the_package_thumbprint_helper(monkeypatch):
+    import iya_pep
+
+    import saml2_sp.pep as pep_module
+
+    # The library keeps no thumbprint code of its own.
+    assert not hasattr(pep_module, "_jwk_thumbprint")
+    assert not hasattr(pep_module, "_package_thumbprint")
+    seen = []
+
+    def helper(pem):
+        seen.append(pem)
+        return "thumb"
+
+    monkeypatch.setattr(iya_pep, "pem_thumbprint", helper)
+    assert pep_module.same_thumbprint(SP_KEY, "thumb") is True
+    assert pep_module.same_thumbprint(SP_KEY, "other") is False
+    assert seen == [SP_KEY, SP_KEY]
+
+
 def test_local_mode_fails_closed_then_decides_in_process(tmp_path):
     pytest.importorskip("iya_pep")
     server = _Pdp()
