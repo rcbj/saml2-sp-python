@@ -9,7 +9,7 @@ requires-python = ">=3.11"
 authors = [{ name = "Iya CyberSecurity Solutions, LLC" }]
 dependencies = [
   "cryptography>=50.0.2",
-  "lxml>=5",
+  "lxml>=6.1.3",
 ]
 
 [project.optional-dependencies]
