@@ -10,18 +10,20 @@ import sys
 
 from saml2_sp.config import resolve_config
 from saml2_sp.service_provider import ServiceProvider
-from saml2_sp.x509util import create_self_signed_key_pair
+from saml2_sp.x509util import SP_ORGANIZATION, create_self_signed_key_pair
 
 USAGE = """Usage:
-  saml2-sp generate-keys --config <saml.json> [--cn <name>] [--days <n>] [--bits <n>] [--force]
-  saml2-sp generate-keys --key <file> --cert <file> [--cn <name>] [--days <n>] [--bits <n>] [--force]
+  saml2-sp generate-keys --config <saml.json> [--cn <name>] [--entity-id <url>] [--days <n>] [--bits <n>] [--force]
+  saml2-sp generate-keys --key <file> --cert <file> [--cn <name>] [--entity-id <url>] [--days <n>] [--bits <n>] [--force]
       A new RSA key and a self-signed certificate, written where the configuration's privateKey and
       certificate point (or to --key and --cert). Refuses to replace existing files without --force.
-      The common name defaults to the host of the configuration's entityId.
+      The subject is CN=<--cn, default 'saml2-sp service provider'>, O=saml2-sp, and the entityID
+      (--entity-id, else the configuration's entityId) as a subjectAltName URI: never a bare host.
 
   saml2-sp metadata --config <saml.json> [--out <file>] [--entity-id <url>] [--acs-url <url>]
       This service provider's SAML metadata, from the configuration and its certificate. Written to
-      --out, or to standard output. --entity-id and --acs-url replace the file's values for this run."""
+      --out, or to standard output. --entity-id and --acs-url replace the file's values for this run.
+      The ssf block is not read: the metadata carries the SAML key pair only."""
 
 
 def parse_args(argv: list[str]) -> tuple[str | None, dict]:
@@ -54,6 +56,7 @@ def key_paths(args: dict) -> dict:
     key = _str(args.get("key"))
     cert = _str(args.get("cert"))
     common_name = _str(args.get("cn"))
+    entity_id = _str(args.get("entity-id"))
     if config_path:
         with open(config_path, encoding="utf-8") as handle:
             raw = json.load(handle)
@@ -69,15 +72,12 @@ def key_paths(args: dict) -> dict:
 
         key = key or at(raw.get("privateKey"), "privateKey")
         cert = cert or at(raw.get("certificate"), "certificate")
-        if not common_name and raw.get("entityId"):
-            from urllib.parse import urlparse
-            try:
-                common_name = urlparse(raw["entityId"]).hostname or raw["entityId"]
-            except Exception:
-                common_name = raw["entityId"]
+        if not entity_id and isinstance(raw.get("entityId"), str):
+            entity_id = raw["entityId"]
     if not key or not cert:
         raise SystemExit(f"generate-keys needs --config, or --key and --cert\n\n{USAGE}")
-    return {"key": os.path.abspath(key), "cert": os.path.abspath(cert), "common_name": common_name or "saml2-sp service provider"}
+    return {"key": os.path.abspath(key), "cert": os.path.abspath(cert),
+            "common_name": common_name or "saml2-sp service provider", "entity_id": entity_id or None}
 
 
 def _write(path: str, text: str, mode: int) -> None:
@@ -104,12 +104,15 @@ def main(argv: list[str] | None = None) -> None:
             raise SystemExit("--days must be a positive whole number")
         if bits is not None and bits not in (2048, 3072, 4096):
             raise SystemExit("--bits must be 2048, 3072 or 4096")
-        pair = create_self_signed_key_pair(paths["common_name"], days or 1095, bits or 3072)
+        pair = create_self_signed_key_pair(paths["common_name"], days or 1095, bits or 3072,
+                                           SP_ORGANIZATION, paths["entity_id"])
         _write(paths["key"], pair.private_key_pem, 0o600)
         _write(paths["cert"], pair.certificate_pem, 0o644)
         print(f"Wrote the private key  {paths['key']} (mode 600)")
         print(f"Wrote the certificate  {paths['cert']}")
-        print(f"  subject   CN={paths['common_name']}")
+        print(f"  subject   CN={paths['common_name']}, O={SP_ORGANIZATION}")
+        if paths["entity_id"]:
+            print(f"  URI SAN   {paths['entity_id']}")
         print(f"  valid to  {pair.valid_to}")
         print(f"  sha256    {pair.fingerprint256}")
         return
@@ -120,6 +123,11 @@ def main(argv: list[str] | None = None) -> None:
         with open(config_path, encoding="utf-8") as handle:
             raw = json.load(handle)
         raw.pop("idpCa", None)
+        # The metadata carries the SAML key pair only. The receiver's own TLS
+        # client identity (ssf.clientCertificate / ssf.clientKey) is not needed,
+        # and may not exist yet: the install script writes the metadata before
+        # the realm issues it.
+        raw.pop("ssf", None)
         if _str(args.get("entity-id")):
             raw["entityId"] = args["entity-id"]
         if _str(args.get("acs-url")):

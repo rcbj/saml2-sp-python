@@ -208,17 +208,7 @@ def start_receiver(sp: ServiceProvider) -> None:
         return
     if not SSF or receiver is not None:
         return
-    tls = {}
-    if getattr(sp.config, "idp_ca", None):
-        tls["ca"] = sp.config.idp_ca
-    client_cert = getattr(sp.config, "ssf_client_certificate", None)
-    client_key = getattr(sp.config, "ssf_client_key", None)
-    if client_cert and client_key:
-        tls["cert"] = client_cert
-        tls["key"] = client_key
-    else:
-        tls["cert"] = sp.config.certificate_pem
-        tls["key"] = sp.config.private_key_pem
+    tls = sp.config.ssf_tls()
 
     def on_end(ids, event):
         for sid in ids:
@@ -797,8 +787,9 @@ class Handler(BaseHTTPRequestHandler):
             self._redirect("/", {"status": 303, "set-cookie": cookie("aset", "", max_age=0)})
             return
         if path == "/attribute-protected":
-            action = "read" if method == "GET" else "write"
-            self._protected(action, "attribute-protected", "attr1")
+            # Always read, as in Rust: the page shows one attribute-gated
+            # resource, and the policy's readAttributeProtected rule is read.
+            self._protected("read", "attribute-protected", "attr1")
             return
         order = re.fullmatch(r"/orders/([^/]+)", path)
         if order:

@@ -22,9 +22,29 @@ AMR_ATTRIBUTES = (
 _POLICY_EVENT = "urn:iya:sts:secevent:event-type:pep-policies-changed"
 
 
+# How to enable the PEP, named by the refusal below. iya-pep is an optional
+# extra (``pep``), as Rust's ``pep`` feature is optional.
+INSTALL_HINT = (
+    'install the optional iya-pep package: pip install "saml2-sp[pep]" '
+    '-r requirements-pep.txt (the exact iya-pep-python commit this library is tested with)'
+)
+
+
 def _engine():
     import iya_pep
     return iya_pep
+
+
+def require_engine():
+    """The package, or a configuration error naming how to install it.
+
+    A ``pep`` section is refused at load when the package is missing, as
+    Rust refuses one in a build without its ``pep`` feature.
+    """
+    try:
+        return _engine()
+    except ImportError as err:
+        raise SamlError("config", "pep is configured, and the iya-pep package is not installed: " + INSTALL_HINT) from err
 
 
 def policies_changed_event() -> str:
@@ -45,6 +65,7 @@ def section(config: dict | None, base_dir: str | None, idp_ca_pem: str | None):
     raw = config.get("pep")
     if not isinstance(raw, dict):
         raise SamlError("config", "pep must be an object")
+    require_engine()
     mapped = dict(raw)
     key = mapped.get("assertionKey")
     if isinstance(key, str):
@@ -90,7 +111,7 @@ def _detail(err: BaseException) -> str:
 
 def build(section_map: dict, idp_entity_id: str | None, entity_id: str | None, sp_key_pem: str | None, ssf_client_key_pem: str | None):
     """Build the PEP. Sends nothing; ``Pep.start`` does."""
-    iya = _engine()
+    iya = require_engine()
     pep_config = iya.PepConfig
     try:
         if hasattr(pep_config, "from_json"):
@@ -389,10 +410,56 @@ def _status_value(name: str, value):
 def same_thumbprint(pem: str | None, thumbprint: str | None) -> bool:
     """True when ``pem``'s JWK thumbprint (RFC 7638) is ``thumbprint``.
 
-    The thumbprint is the package's ``iya_pep.pem_thumbprint``, the helper
-    Rust's library calls; a key it cannot read (None) is not the PEP's key.
+    The thumbprint is the package's ``iya_pep.jwk_thumbprint`` of the key's
+    public JWK, as Rust's library takes it of the SP key's (``rsa_jwk``). It
+    fails closed: an empty PEP thumbprint, or a key of this library's that
+    cannot be read, cannot be compared, so the configuration is refused
+    rather than taken as "different".
     """
-    if not pem or not thumbprint:
+    if not thumbprint:
+        raise SamlError("config", "the PEP key's thumbprint could not be computed, so it cannot be compared with the service provider's keys")
+    if not pem:
         return False
-    own = _engine().pem_thumbprint(pem)
-    return bool(own) and own == thumbprint
+    own = _engine().jwk_thumbprint(public_jwk(pem))
+    if not own:
+        raise SamlError("config", "a key of the service provider's could not be read for its thumbprint, so the PEP's key cannot be compared with it")
+    return own == thumbprint
+
+
+def public_jwk(pem: str) -> dict | None:
+    """The public JWK of a PEM private key (RSA, EC or Ed25519), or None.
+
+    Any size or curve: a key the PEP itself could not use is still compared,
+    and the comparison is what decides.
+    """
+    import base64
+
+    from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat, load_pem_private_key
+
+    def b64(data: bytes) -> str:
+        return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+
+    def uint(value: int, size: int | None = None) -> bytes:
+        length = size if size is not None else max(1, (value.bit_length() + 7) // 8)
+        return value.to_bytes(length, "big")
+
+    try:
+        key = load_pem_private_key(pem.encode("utf-8"), password=None)
+    except Exception:
+        return None
+    if isinstance(key, rsa.RSAPrivateKey):
+        numbers = key.public_key().public_numbers()
+        return {"kty": "RSA", "n": b64(uint(numbers.n)), "e": b64(uint(numbers.e))}
+    if isinstance(key, ec.EllipticCurvePrivateKey):
+        curves = {"secp256r1": "P-256", "secp384r1": "P-384", "secp521r1": "P-521"}
+        crv = curves.get(key.curve.name)
+        if crv is None:
+            return None
+        size = (key.curve.key_size + 7) // 8
+        numbers = key.public_key().public_numbers()
+        return {"kty": "EC", "crv": crv, "x": b64(uint(numbers.x, size)), "y": b64(uint(numbers.y, size))}
+    if isinstance(key, ed25519.Ed25519PrivateKey):
+        raw = key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+        return {"kty": "OKP", "crv": "Ed25519", "x": b64(raw)}
+    return None

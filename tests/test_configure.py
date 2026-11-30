@@ -212,3 +212,66 @@ def test_orders_policy_and_the_pep_plan(directory):
     assert "subject.acr -> urn:example:acr" in lines
     assert "generated/pep-key.pem" in lines
     assert '"mode": "local"' in lines
+
+
+def _subject_and_san(cert_path):
+    from cryptography import x509
+
+    cert = x509.load_pem_x509_certificate(Path(cert_path).read_bytes())
+    san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    return cert.subject.rfc4514_string(), san.get_values_for_type(x509.UniformResourceIdentifier)
+
+
+def test_generate_keys_names_the_sp_and_metadata_needs_no_ssf_client_files(tmp_path):
+    # As Rust's metadata_needs_no_ssf_client_files_and_keys_are_named: the
+    # install script writes the metadata before the realm issues the
+    # receiver's TLS client certificate, and the key pair is never CN=localhost.
+    from saml2_sp.cli import main as cli_main
+
+    (tmp_path / "generated").mkdir()
+    config = tmp_path / "saml.json"
+    config.write_text(json.dumps({
+        "entityId": "http://localhost:3047/saml/metadata", "acsUrl": "http://localhost:3047/saml/acs",
+        "privateKey": "file:generated/sp.key", "certificate": "file:generated/sp.crt",
+        "idpMetadata": "file:generated/idp-metadata.xml",
+        "ssf": {"transmitter": "https://localhost:8081", "clientCertificate": "generated/ssf-client.crt", "clientKey": "generated/ssf-client.key"},
+    }), encoding="utf-8")
+    cli_main(["generate-keys", "--config", str(config), "--cn", "saml2-sp-python demo SP", "--bits", "2048"])
+    subject, uris = _subject_and_san(tmp_path / "generated" / "sp.crt")
+    assert subject == "O=saml2-sp,CN=saml2-sp-python demo SP"
+    assert uris == ["http://localhost:3047/saml/metadata"]
+    out = tmp_path / "generated" / "sp-metadata.xml"
+    cli_main(["metadata", "--config", str(config), "--out", str(out)])
+    assert 'entityID="http://localhost:3047/saml/metadata"' in out.read_text(encoding="utf-8")
+    xml = metadata_for(str(config), "http://localhost:3047/saml/metadata", "http://localhost:3047/saml/acs")
+    assert 'entityID="http://localhost:3047/saml/metadata"' in xml
+
+
+def test_new_sp_keys_replaces_the_pair_and_retires_the_old_certificate(tmp_path):
+    import configure_iya_sts as script
+
+    assert parse_args(["--new-sp-keys"]).new_sp_keys is True
+    assert parse_args([]).new_sp_keys is False
+    (tmp_path / "generated").mkdir()
+    config = tmp_path / "saml.json"
+    config.write_text(json.dumps({
+        "entityId": "http://localhost:3047/saml/metadata", "acsUrl": "http://localhost:3047/saml/acs",
+        "privateKey": "generated/sp.key", "certificate": "generated/sp.crt",
+        "idpMetadata": "generated/idp-metadata.xml",
+    }), encoding="utf-8")
+    script._generate_keys(str(config), "http://localhost:3047/saml/metadata")
+    cert = tmp_path / "generated" / "sp.crt"
+    subject, uris = _subject_and_san(cert)
+    assert subject == "O=saml2-sp,CN=" + script.SP_CERT_CN
+    assert script.SP_CERT_CN == "saml2-sp-python demo SP"
+    assert uris == ["http://localhost:3047/saml/metadata"]
+    old = script.certificate_sha256(cert.read_text(encoding="utf-8"))
+    with pytest.raises(SystemExit):
+        script._generate_keys(str(config), "http://localhost:3047/saml/metadata")
+    script.retire_current_sp_certificate(str(config), str(cert))
+    script.retire_current_sp_certificate(str(config), str(cert))
+    script._generate_keys(str(config), "http://localhost:3047/saml/metadata", force=True)
+    new = script.certificate_sha256(cert.read_text(encoding="utf-8"))
+    assert new and new != old
+    retired = (tmp_path / script.RETIRED_SP_CERTS).read_text(encoding="utf-8").splitlines()
+    assert retired == [old]
