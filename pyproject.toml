@@ -1,7 +1,7 @@
 [project]
 name = "saml2-sp"
 version = "0.1.1"
-description = "Server-side SAML 2.0 service provider: signed AuthnRequests, HTTP-POST, HTTP-Redirect and HTTP-Artifact responses, encrypted assertions, and a Shared Signals poll receiver."
+description = "Server-side SAML 2.0 service provider: signed AuthnRequests, HTTP-POST, HTTP-Redirect and HTTP-Artifact responses, encrypted assertions, a Shared Signals poll receiver, and an embedded iya-sts remote PEP."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
