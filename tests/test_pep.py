@@ -9,7 +9,6 @@ tests are skipped. The wiring tests do not.
 from __future__ import annotations
 
 import json
-import re
 import sys
 import threading
 import urllib.error
@@ -36,8 +35,6 @@ ROOT = Path(__file__).resolve().parents[1]
 AUTHZEN = ROOT / "src" / "authzen"
 SESSION = "L-authzen"
 FORBIDDEN = {3000, 8081, *range(18481, 18496)}
-SUBJECT_ID = re.compile(r'subject-id"[^>]*>\s*<AttributeValue[^>]*>([^<]*)<')
-DESIGNATOR = re.compile(r'<AttributeDesignator[^>]*Category="([^"]*)"[^>]*AttributeId="([^"]*)"[^>]*DataType="([^"]*)"')
 
 READ_ONLY = (
     '<Policy xmlns="urn:oasis:names:tc:xacml:3.0:core:schema:wd-17" PolicyId="orders" Version="1.0" '
@@ -189,21 +186,83 @@ def _xml(value: str) -> str:
     return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
 
 
+def _after(text: str, marker: str, start: int) -> int:
+    return text.find(marker, start)
+
+
+def _subject_id(query: str) -> str:
+    """The subject id in a PIP query.
+
+    A scan, not a regular expression. The query is caller-supplied XML, and a
+    quantified pattern over it is polynomial.
+    """
+    at = query.find('subject-id"')
+    if at < 0:
+        return ""
+    tag_end = query.find(">", at)
+    if tag_end < 0:
+        return ""
+    value_at = query.find("<AttributeValue", tag_end)
+    if value_at < 0:
+        return ""
+    open_end = query.find(">", value_at)
+    close = query.find("<", open_end + 1) if open_end >= 0 else -1
+    if open_end < 0 or close < 0:
+        return ""
+    return query[open_end + 1:close].strip()
+
+
+def _designators(query: str):
+    """Each AttributeDesignator's category, id, and data type, in order."""
+    start = 0
+    while True:
+        at = _after(query, "<AttributeDesignator", start)
+        if at < 0:
+            return
+        tag_end = query.find(">", at)
+        if tag_end < 0:
+            return
+        tag = query[at:tag_end]
+        category = _attr(tag, "Category", 0)
+        attribute = (
+            _attr(tag, "AttributeId", category[1]) if category else None
+        )
+        data_type = (
+            _attr(tag, "DataType", attribute[1]) if attribute else None
+        )
+        if category and attribute and data_type:
+            yield category[0], attribute[0], data_type[0]
+        start = tag_end + 1
+
+
+def _attr(tag: str, name: str, start: int):
+    marker = name + '="'
+    at = tag.find(marker, start)
+    if at < 0:
+        return None
+    value_at = at + len(marker)
+    end = tag.find('"', value_at)
+    if end < 0:
+        return None
+    return tag[value_at:end], end + 1
+
+
 def _pip(table, query: str) -> str:
     if not table:
         return '<PIPResponse xmlns="urn:sts:xacml:pip:1.0"></PIPResponse>'
-    found = SUBJECT_ID.search(query)
-    person = (table.get("directory") or {}).get(found.group(1) if found else "", {})
+    person = (table.get("directory") or {}).get(_subject_id(query), {})
     out = ['<PIPResponse xmlns="urn:sts:xacml:pip:1.0">']
-    for match in DESIGNATOR.finditer(query):
-        value = person.get(match.group(2)) if isinstance(person, dict) else None
+    for category, attribute, data_type in _designators(query):
+        value = person.get(attribute) if isinstance(person, dict) else None
         if not isinstance(value, str):
             continue
         out.append(
             '<Attributes xmlns="urn:oasis:names:tc:xacml:3.0:core:schema:wd-17" Category="'
-            + _xml(match.group(1)) + '"><Attribute AttributeId="' + _xml(match.group(2))
-            + '" IncludeInResult="false"><AttributeValue DataType="' + _xml(match.group(3))
-            + '">' + _xml(value) + "</AttributeValue></Attribute></Attributes>"
+            + _xml(category) + '"><Attribute AttributeId="'
+            + _xml(attribute)
+            + '" IncludeInResult="false"><AttributeValue DataType="'
+            + _xml(data_type) + '">' + _xml(value)
+            + "</AttributeValue></Attribute></Attributes>"
         )
     out.append("</PIPResponse>")
     return "".join(out)
