@@ -59,6 +59,7 @@ class SignalsReceiver:
         self._keys: list = []
         self._keys_at = 0.0
         self._timer: threading.Timer | None = None
+        self._timer_lock = threading.Lock()
         self._running = False
         self._ack: list[str] = []
         self._errs: dict = {}
@@ -68,7 +69,11 @@ class SignalsReceiver:
         self._pep = None
         self._add_subjects = True
         self._subject_calls: list[tuple] = []
-        self._subject_lock = threading.Lock()
+        # Held across a change to the index, the check of who else is
+        # signed in, and the queueing of the Add or Remove Subject it causes,
+        # so the queue's order is the index's: the last call queued for a
+        # person always matches whether they are still signed in.
+        self._subject_lock = threading.RLock()
         self._subject_error: str | None = None
         self._pep_stream = None
 
@@ -111,11 +116,12 @@ class SignalsReceiver:
 
     def track(self, local_id: str, login, expires_at=None) -> None:
         record = tracked_from(local_id, login, self._subject_attribute, expires_at)
-        self._index.add(record)
-        if not self._add_subjects:
-            return
-        for kind, value in _identifiers(record):
-            self._queue_subject(True, kind, value)
+        with self._subject_lock:
+            self._index.add(record)
+            if not self._add_subjects:
+                return
+            for kind, value in _identifiers(record):
+                self._queue_subject(True, kind, value)
 
     def untrack(self, local_id: str) -> None:
         self._forget(local_id)
@@ -201,10 +207,13 @@ class SignalsReceiver:
         self._iteration()
 
     def stop(self) -> None:
-        self._running = False
-        if self._timer is not None:
-            self._timer.cancel()
-            self._timer = None
+        # Under _timer_lock, so a poll finishing now cannot arm a timer after
+        # this cancels the last one.
+        with self._timer_lock:
+            self._running = False
+            if self._timer is not None:
+                self._timer.cancel()
+                self._timer = None
         if self._pep is not None:
             self._set_pep_stream("down")
 
@@ -218,11 +227,12 @@ class SignalsReceiver:
         except Exception as err:
             self._log.warn(f"ssf: poll failed: {err}")
             delay = min(self._poll_interval_ms * 4, 60_000)
-        if self._running:
-            timer = threading.Timer(delay / 1000, self._iteration)
-            timer.daemon = True
-            self._timer = timer
-            timer.start()
+        with self._timer_lock:
+            if self._running:
+                timer = threading.Timer(delay / 1000, self._iteration)
+                timer.daemon = True
+                self._timer = timer
+                timer.start()
 
     def poll_once(self) -> bool:
         with self._gate:
@@ -455,13 +465,14 @@ class SignalsReceiver:
             self._subject_calls.insert(0, (True, "opaque", application))
 
     def _forget(self, local_id: str) -> None:
-        record = self._index.take(local_id)
-        if record is None or not self._add_subjects:
-            return
-        for kind, value in _identifiers(record):
-            others = self._index.by_email(value) if kind == "email" else self._index.by_person(value)
-            if not others:
-                self._queue_subject(False, kind, value)
+        with self._subject_lock:
+            record = self._index.take(local_id)
+            if record is None or not self._add_subjects:
+                return
+            for kind, value in _identifiers(record):
+                others = self._index.by_email(value) if kind == "email" else self._index.by_person(value)
+                if not others:
+                    self._queue_subject(False, kind, value)
 
     def _queue_subject(self, add: bool, kind: str, value: str) -> None:
         with self._subject_lock:

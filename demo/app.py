@@ -19,6 +19,7 @@ import hmac
 import hashlib
 import json
 import os
+import queue
 import secrets
 import sys
 import threading
@@ -124,7 +125,27 @@ _sp = None
 _sp_lock = threading.Lock()
 sessions: dict[str, dict] = {}
 account_sets: dict[str, list[str]] = {}
+# Request threads and the receiver's poll thread change sessions and
+# account_sets together; every read-modify-write of either holds _state_lock.
+_state_lock = threading.RLock()
 listeners: dict[str, set] = {}
+# Guards listeners: an SSE handler adding its stream, another removing its
+# own, and tell() taking a snapshot.
+_listeners_lock = threading.Lock()
+# How long a write to one browser's event stream may block before that
+# stream is dropped; a stalled browser never holds up anyone else's events.
+SSE_WRITE_TIMEOUT_S = 10
+SSE_QUEUE = 256
+# Two sign-ins that finish at once in one browser cannot both be kept: the
+# browser keeps one account-set cookie. The first to finish is kept, and a
+# later one that started from the same browser state is refused and never
+# stored. That state is either the account set the browser presented, which
+# the first sign-in replaced (replaced_sets: old set -> the set replacing
+# it), or, in a browser with no set yet, the sign-in cookie both carried
+# (claimed_pending: its request ids -> the set it created). An entry means
+# something only while its set is live, and is dropped when it is not.
+replaced_sets: dict[str, str] = {}
+claimed_pending: dict[tuple, str] = {}
 sequence = 0
 verifications_asked: dict[str, str] = {}
 stream_status = None
@@ -154,30 +175,55 @@ def _drop_sp() -> None:
 
 
 def end_session(sid: str) -> None:
-    found = sessions.pop(sid, None)
-    if not found:
-        return
-    left = [item for item in account_sets.get(found["set_id"], []) if item != sid]
-    if left:
-        account_sets[found["set_id"]] = left
-    else:
-        account_sets.pop(found["set_id"], None)
+    with _state_lock:
+        found = sessions.pop(sid, None)
+        if not found:
+            return
+        left = [item for item in account_sets.get(found["set_id"], []) if item != sid]
+        if left:
+            account_sets[found["set_id"]] = left
+        else:
+            account_sets.pop(found["set_id"], None)
+
+
+def _forget_dead_claims() -> None:
+    """Drops the race records whose set has ended. The caller holds _state_lock."""
+    for old, new in list(replaced_sets.items()):
+        if new not in account_sets:
+            del replaced_sets[old]
+    for claim, new in list(claimed_pending.items()):
+        if new not in account_sets:
+            del claimed_pending[claim]
 
 
 def tell(sid: str, event: str, data, event_id: int | None = None) -> None:
-    dead = []
-    for stream in list(listeners.get(sid, ())):
-        prefix = f"id: {event_id}\n" if event_id is not None else ""
-        try:
-            stream.write(f"{prefix}event: {event}\ndata: {json.dumps(data)}\n\n")
-        except Exception:
-            dead.append(stream)
+    """Queues an event for each of a session's open event streams. It never
+    writes to a socket: each stream's own request thread does, so the
+    receiver's poll thread cannot be held up by a slow browser."""
+    prefix = f"id: {event_id}\n" if event_id is not None else ""
+    text = f"{prefix}event: {event}\ndata: {json.dumps(data)}\n\n"
+    with _listeners_lock:
+        streams = list(listeners.get(sid, ()))
+        if event == "signed-out":
+            listeners.pop(sid, None)
+    for stream in streams:
+        stream.send(text)
         if event == "signed-out":
             stream.close()
-    for stream in dead:
-        listeners.get(sid, set()).discard(stream)
-    if event == "signed-out":
-        listeners.pop(sid, None)
+
+
+def _listen(sid: str, stream: "Stream") -> None:
+    with _listeners_lock:
+        listeners.setdefault(sid, set()).add(stream)
+
+
+def _unlisten(sid: str, stream: "Stream") -> None:
+    with _listeners_lock:
+        found = listeners.get(sid)
+        if found is not None:
+            found.discard(stream)
+            if not found:
+                listeners.pop(sid, None)
 
 
 def short_type(uri: str) -> str:
@@ -193,11 +239,12 @@ def family_of(uri: str) -> str:
 
 
 def log_for(sid: str, entry: dict) -> None:
-    found = sessions.get(sid)
-    if not found:
-        return
-    found["signals"].insert(0, entry)
-    del found["signals"][LOG_SIZE:]
+    with _state_lock:
+        found = sessions.get(sid)
+        if not found:
+            return
+        found["signals"].insert(0, entry)
+        del found["signals"][LOG_SIZE:]
     tell(sid, "signal", entry, entry["id"])
 
 
@@ -256,7 +303,9 @@ def start_receiver(sp: ServiceProvider) -> None:
             return
         if event.type == EVENT["stream_updated"]:
             stream_status = {"status": str((event.payload or {}).get("status") or ""), "reason": (event.payload or {}).get("reason"), "at": entry["at"]}
-            for sid in list(listeners):
+            with _listeners_lock:
+                open_now = list(listeners)
+            for sid in open_now:
                 tell(sid, "stream", stream_status)
             return
         if not event.ended:
@@ -331,16 +380,20 @@ def cookie(name: str, value: str, path: str = "/", max_age: int | None = None, s
 
 def accounts_of_set(set_id: str | None) -> list[dict]:
     out = []
-    for sid in list((account_sets.get(set_id) if set_id else None) or []):
-        found = sessions.get(sid)
-        if not found:
-            continue
-        if found["expires"] <= time.time() * 1000:
-            end_session(sid)
-            if receiver is not None:
-                receiver.untrack(sid)
-            continue
-        out.append({"sid": sid, "session": found})
+    expired = []
+    with _state_lock:
+        for sid in list((account_sets.get(set_id) if set_id else None) or []):
+            found = sessions.get(sid)
+            if not found:
+                continue
+            if found["expires"] <= time.time() * 1000:
+                end_session(sid)
+                expired.append(sid)
+                continue
+            out.append({"sid": sid, "session": found})
+    if receiver is not None:
+        for sid in expired:
+            receiver.untrack(sid)
     return out
 
 
@@ -597,20 +650,34 @@ def _decision_body(session, action: str, resource_type: str, resource_id: str, k
 
 
 class Stream:
+    """One browser's event stream. send() and close() are for any thread and
+    never block; write() is for the stream's own request thread only."""
+
     def __init__(self, handler: BaseHTTPRequestHandler) -> None:
         self.handler = handler
         self.closed = threading.Event()
-        self.lock = threading.Lock()
+        self.outbox: queue.Queue = queue.Queue(maxsize=SSE_QUEUE)
+
+    def send(self, text: str) -> None:
+        if self.closed.is_set():
+            return
+        try:
+            self.outbox.put_nowait(text)
+        except queue.Full:
+            # A browser this far behind is dropped; it reconnects and is
+            # sent what it missed (Last-Event-ID).
+            self.close()
 
     def write(self, text: str) -> None:
-        with self.lock:
-            if self.closed.is_set():
-                return
-            self.handler.wfile.write(text.encode())
-            self.handler.wfile.flush()
+        self.handler.wfile.write(text.encode())
+        self.handler.wfile.flush()
 
     def close(self) -> None:
         self.closed.set()
+        try:
+            self.outbox.put_nowait(None)
+        except queue.Full:
+            pass
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -805,13 +872,14 @@ class Handler(BaseHTTPRequestHandler):
         self._send(404, page("Not found", "<h1>Not found</h1>"))
 
     def _live_status(self) -> None:
-        now = time.time() * 1000
-        alive = [found for found in sessions.values() if found["expires"] > now]
+        # Only this browser's own account set (its aset cookie): another
+        # person's sign-in is never shown here.
+        mine = accounts_of_set(cookies_of(self.headers.get("cookie")).get("aset"))
         subject = None
-        if alive:
-            subject = display_name(alive[0]["login"]) or None
+        if mine:
+            subject = display_name(mine[0]["session"]["login"]) or None
         body = {
-            "signedIn": bool(alive),
+            "signedIn": bool(mine),
             "subject": subject,
             "receiver": receiver_state,
             "events": [{"type": item["type"], "jti": item["jti"]} for item in list(live_events)],
@@ -878,23 +946,32 @@ class Handler(BaseHTTPRequestHandler):
         after = int(after_header or (query.get("after") or ["0"])[0] or 0)
         stream = Stream(self)
         try:
+            # A browser that stops reading makes a write fail after this
+            # long, rather than holding this thread for ever.
+            self.connection.settimeout(SSE_WRITE_TIMEOUT_S)
+            _listen(sid, stream)
             stream.write("retry: 2000\n\n")
-            for entry in reversed(here["session"]["signals"]):
+            for entry in reversed(list(here["session"]["signals"])):
                 if entry["id"] > after:
                     stream.write(f"id: {entry['id']}\nevent: signal\ndata: {json.dumps(entry)}\n\n")
             if stream_status:
                 stream.write(f"event: stream\ndata: {json.dumps(stream_status)}\n\n")
-            listeners.setdefault(sid, set()).add(stream)
-            while not stream.closed.wait(20):
-                stream.write(": keep-alive\n\n")
+            while True:
+                try:
+                    text = stream.outbox.get(timeout=20)
+                except queue.Empty:
+                    if stream.closed.is_set():
+                        break
+                    stream.write(": keep-alive\n\n")
+                    continue
+                if text is None:
+                    break
+                stream.write(text)
         except Exception:
-            stream.close()
+            pass
         finally:
-            found = listeners.get(sid)
-            if found is not None:
-                found.discard(stream)
-                if not found:
-                    listeners.pop(sid, None)
+            stream.close()
+            _unlisten(sid, stream)
         self.close_connection = True
 
     def _login(self, query: dict) -> None:
@@ -937,40 +1014,57 @@ class Handler(BaseHTTPRequestHandler):
         try:
             login = sp.acs(self.command, self.path, body, request_id=pending.get("ids"))
             now = time.time() * 1000
-            if len(sessions) >= MAX_SESSIONS:
-                for key, value in list(sessions.items()):
-                    if value["expires"] <= now:
-                        sessions.pop(key, None)
-            if len(sessions) >= MAX_SESSIONS:
-                raise RuntimeError("too many sessions")
             sid = base64.urlsafe_b64encode(secrets.token_bytes(32)).rstrip(b"=").decode()
             cap = login.session_not_on_or_after.timestamp() * 1000 if login.session_not_on_or_after else float("inf")
             until = min(now + SESSION_MS, cap)
             old_set = pending.get("set") or cookies_of(self.headers.get("cookie")).get("aset")
-            accounts = accounts_of_set(old_set)
-            existing = next((item for item in accounts if same_person(item["session"]["login"], login)), None)
-            account = existing["session"]["account"] if existing else base64.urlsafe_b64encode(secrets.token_bytes(9)).rstrip(b"=").decode()
+            claim = tuple(pending.get("ids") or ())
+            # The account set is read, changed and written back as one step.
+            with _state_lock:
+                _forget_dead_claims()
+                live_set = bool(old_set) and old_set in account_sets
+                raced = (old_set and not live_set and replaced_sets.get(old_set) in account_sets) or (
+                    not live_set and claim and claimed_pending.get(claim) in account_sets)
+                if raced:
+                    raise SamlError("validation", "another sign-in in this browser finished at the same moment and was kept; this one was not")
+                swept = []
+                if len(sessions) >= MAX_SESSIONS:
+                    for key, value in list(sessions.items()):
+                        if value["expires"] <= now:
+                            end_session(key)
+                            swept.append(key)
+                if len(sessions) >= MAX_SESSIONS:
+                    raise RuntimeError("too many sessions")
+                accounts = accounts_of_set(old_set)
+                existing = next((item for item in accounts if same_person(item["session"]["login"], login)), None)
+                account = existing["session"]["account"] if existing else base64.urlsafe_b64encode(secrets.token_bytes(9)).rstrip(b"=").decode()
+                if existing:
+                    end_session(existing["sid"])
+                    swept.append(existing["sid"])
+                set_id = base64.urlsafe_b64encode(secrets.token_bytes(32)).rstrip(b"=").decode()
+                order = [sid if item["sid"] == (existing["sid"] if existing else None) else item["sid"] for item in accounts]
+                if not existing:
+                    order.append(sid)
+                if old_set:
+                    account_sets.pop(old_set, None)
+                    replaced_sets[old_set] = set_id
+                if claim:
+                    claimed_pending[claim] = set_id
+                account_sets[set_id] = order
+                for item in order:
+                    if item != sid and item in sessions:
+                        sessions[item]["set_id"] = set_id
+                sessions[sid] = {"login": login, "expires": until, "signals": [], "set_id": set_id, "account": account}
+                longest = max(sessions[item]["expires"] for item in order if item in sessions)
+            if receiver is not None:
+                for gone in swept:
+                    receiver.untrack(gone)
             if existing:
-                end_session(existing["sid"])
-                if receiver is not None:
-                    receiver.untrack(existing["sid"])
                 tell(existing["sid"], "replaced", {})
-            set_id = base64.urlsafe_b64encode(secrets.token_bytes(32)).rstrip(b"=").decode()
-            order = [sid if item["sid"] == (existing["sid"] if existing else None) else item["sid"] for item in accounts]
-            if not existing:
-                order.append(sid)
-            if old_set:
-                account_sets.pop(old_set, None)
-            account_sets[set_id] = order
-            for item in order:
-                if item != sid and item in sessions:
-                    sessions[item]["set_id"] = set_id
-            sessions[sid] = {"login": login, "expires": until, "signals": [], "set_id": set_id, "account": account}
             if receiver is not None:
                 from datetime import datetime, timezone
                 receiver.track(sid, login, datetime.fromtimestamp(until / 1000, timezone.utc))
             print(f"signed in {login.name_id} by {login.binding} (assertion {login.assertion_id}); {len(order)} account(s) in this browser")
-            longest = max(sessions[item]["expires"] for item in order)
             self._redirect(f"/u/{account}/", {"status": 303, "set-cookie": [clear, cookie("aset", set_id, max_age=max(0, int((longest - now) / 1000)))]})
         except Exception as err:
             what = f"{err.code}: {err}" if isinstance(err, SamlError) else str(err)
@@ -1006,6 +1100,14 @@ def _secure_from_config() -> None:
 
 def main() -> None:
     _secure_from_config()
+    # The service provider (and its receiver) is built before the server
+    # listens. When the identity provider is not ready yet, the first request
+    # that needs it builds it, under _sp_lock.
+    try:
+        service_provider()
+    except Exception as err:
+        _drop_sp()
+        print(f"the service provider is not ready yet: {err}")
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     print(f"saml2-sp demo on port {PORT}, configuration {CONFIG}")
     try:
