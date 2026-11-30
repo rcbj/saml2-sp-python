@@ -8,7 +8,7 @@ license-files = ["LICENSE"]
 requires-python = ">=3.11"
 authors = [{ name = "Iya CyberSecurity Solutions, LLC" }]
 dependencies = [
-  "cryptography>=42",
+  "cryptography>=50.0.2",
   "lxml>=5",
 ]
 
