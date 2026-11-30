@@ -96,11 +96,20 @@ Every key, certificate and secret the demo and its install script use, with who 
 
 The PEP's credential is the same in both: a certified key and a DPoP-bound token. The receiver's realm-issued TLS client certificate is checked the same way. The install script's `--idp` is the realm URL (`https://host/realm/<id>` or the default realm).
 
+## Thread safety
+
+- **One `ServiceProvider` is shared by every request thread.** `login`, `acs`, `decide` and `decide_session` may be called from any number of threads at once. An assertion is accepted once even when several threads present it together (`MemoryReplayCache` checks and records in one step).
+- **One `SignalsReceiver` is shared too.** `track` and `untrack` may be called from request threads while the poll thread ends sessions. The index change and the queued Add or Remove Subject are one step under one lock, so the last call queued for a person always matches whether they are still signed in.
+- **A replacement replay cache or session index must be thread-safe.** It is called from request threads and the poll thread at once, and must make each method atomic, as the memory ones do.
+- **The demo** keeps each browser's accounts under its own `aset` cookie, changes them under one lock, and never writes to a browser's event stream from the poll thread: each stream has a bounded queue and its own request thread, with a write timeout. Two sign-ins that finish at once in one browser cannot both be kept, because the browser keeps one cookie: the first is kept, and the other is refused and never stored.
+
 ## Tests
 
 ```bash
 docker build --target test .
 ```
+
+`tests/test_concurrency.py` is the concurrency suite: barrier-started threads over many rounds for the replay cache, the session index, Shared Signals ordering, and the demo with several browsers.
 
 The suite runs in a container. The `test` stage installs the `pep` extra with `iya-pep` at the commit `requirements-pep.txt` pins, before pytest, and the PEP tests import it outright, so none of them skips. That fetch is not retried. The demo image installs the same pin.
 
