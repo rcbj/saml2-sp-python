@@ -163,6 +163,8 @@ def test_registers_a_loopback_entity_on_the_demo_port(directory):
     assert published == {"entityId": "https://app.example/saml/metadata", "acsUrl": "https://app.example/saml/acs"}
     explicit = endpoints_for(file["entityId"], file["acsUrl"], {"public_url": "http://app.test:9", "public_url_given": True, "port": 3001})
     assert explicit == {"entityId": "http://app.test:9/saml/metadata", "acsUrl": "http://app.test:9/saml/acs"}
+    plain = endpoints_for("saml2-sp-python-demo", "http://localhost:3000/saml/acs", {"public_url": "http://app.test:9", "public_url_given": True, "port": 3001})
+    assert plain == {"entityId": "saml2-sp-python-demo", "acsUrl": "http://app.test:9/saml/acs"}
     assert demo_port("3000", "3001") == 3001
     assert demo_port("3001", "") == 3001
     assert demo_port("3000", "nope") == 3000
