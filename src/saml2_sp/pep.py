@@ -371,6 +371,10 @@ _STATUS_NAMES = {
     "records_shipped": "recordsShipped",
     "records_dropped": "recordsDropped",
     "events_ignored": "eventsIgnored",
+    "mean_decision_micros": "meanDecisionMicros",
+    "max_decision_micros": "maxDecisionMicros",
+    "permit_cache_hits": "permitCacheHits",
+    "uptime": "uptimeMs",
 }
 
 

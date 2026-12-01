@@ -402,14 +402,19 @@ def _require(status, body, want, parts):
         assert part in body, f"missing {part!r} in {body[:800]}"
 
 
-def _counts(body, decisions):
+def _counts(body, decisions, allowed, refused):
     panel = body.split('id="pep-panel"', 1)[-1]
-    assert f"<th>decisions</th><td>{decisions}</td>" in panel, panel[:900]
-    assert "<th>holdsPolicy</th><td>True</td>" in panel
-    assert "<th>policyCount</th><td>1</td>" in panel
-    assert f"<th>name</th><td>{_PEP_NAME}</td>" in panel
-    assert "<th>allowed</th>" not in panel
-    assert "<th>refused</th>" not in panel
+    for part in (
+        f"<th>Decisions</th><td>{decisions}</td>",
+        f"<th>Allowed</th><td>{allowed}</td>",
+        f"<th>Denied</th><td>{refused}</td>",
+        f"<th>Name</th><td>{_PEP_NAME}</td>",
+        'id="pep-decisions"',
+        'id="pep-cached-policy"',
+        'id="pep-the-pep"',
+        'id="pep-control-plane"',
+    ):
+        assert part in panel, part
 
 
 def _live(port, cookie, decisions, allowed, refused):
@@ -479,8 +484,8 @@ def _login(user, account):
 def test_demo_flow_matches_the_policy(tmp_path):
     """The orders policy, driven through the demo.
 
-    The policy panel omits allowed and refused. Those counters are on
-    /live-status and /pep-status. The panel renders holdsPolicy as True.
+    The policy panel reports Decisions, Allowed, and Denied. Denied is the
+    refused counter. The same counters are on /live-status and /pep-status.
     """
     pdp = _serve(_PDP)
     pdp_url = f"http://127.0.0.1:{pdp.server_address[1]}"
@@ -583,7 +588,7 @@ def test_demo_flow_matches_the_policy(tmp_path):
         assert 'class="log-item"' not in events
         status, policy, _location = _exchange(port, "GET", allowed_home + "?tab=pep", allowed)
         assert status == 200
-        _counts(policy, 0)
+        _counts(policy, 0, 0, 0)
         _live(port, allowed, 0, 0, 0)
 
         status, _body, location = _exchange(port, "POST", allowed_home + "signals/verify", allowed)
@@ -598,13 +603,13 @@ def test_demo_flow_matches_the_policy(tmp_path):
         status, body, _location = _exchange(port, "POST", "/orders/42", allowed)
         _require(status, body, 403, ["<h1>Not allowed</h1>"])
         status, policy, _location = _exchange(port, "GET", allowed_home + "?tab=pep", allowed)
-        _counts(policy, 3)
+        _counts(policy, 3, 2, 1)
         _live(port, allowed, 3, 2, 1)
 
         status, home, _location = _exchange(port, "GET", denied_home, denied)
         _require(status, home, 200, ["<h1>Signed in as saml-demo-denied</h1>", ">Policy enforcement<"])
         status, policy, _location = _exchange(port, "GET", denied_home + "?tab=pep", denied)
-        _counts(policy, 3)
+        _counts(policy, 3, 2, 1)
         _live(port, denied, 3, 2, 1)
         status, body, _location = _exchange(port, "GET", "/attribute-protected", denied)
         _require(status, body, 403, ["<h1>Not allowed</h1>", "The PEP denied it:"])
@@ -612,7 +617,7 @@ def test_demo_flow_matches_the_policy(tmp_path):
         _require(status, body, 200, ["<h1>Order 42</h1>", "The PEP permitted <code>read</code>"])
         status, body, _location = _exchange(port, "POST", "/orders/42", denied)
         _require(status, body, 403, ["<h1>Not allowed</h1>"])
-        _counts(_exchange(port, "GET", denied_home + "?tab=pep", denied)[1], 6)
+        _counts(_exchange(port, "GET", denied_home + "?tab=pep", denied)[1], 6, 3, 3)
         _live(port, denied, 6, 3, 3)
     finally:
         if server is not None:
