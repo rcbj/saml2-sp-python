@@ -207,6 +207,9 @@ def test_the_library_trusts_the_identity_provider_through_the_saved_file(provide
         pair = create_self_signed_key_pair("saml2-sp-demo", bits=2048)
         (demo / "generated" / "sp.key").write_text(pair.private_key_pem, encoding="utf-8")
         (demo / "generated" / "sp.crt").write_text(pair.certificate_pem, encoding="utf-8")
+        # The shipped demo names this pair. resolve_config reads it.
+        (demo / "generated" / "ssf-client.key").write_text(pair.private_key_pem, encoding="utf-8")
+        (demo / "generated" / "ssf-client.crt").write_text(pair.certificate_pem, encoding="utf-8")
         raw = json.loads((demo / "saml.json").read_text(encoding="utf-8"))
         raw["idpMetadata"] = url
         config = resolve_config(raw, str(demo))

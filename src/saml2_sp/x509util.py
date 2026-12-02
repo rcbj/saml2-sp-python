@@ -31,9 +31,23 @@ class KeyPair:
         return not_after.strftime("%b %d %H:%M:%S %Y GMT").replace(" 0", "  ")
 
 
-def create_self_signed_key_pair(common_name: str, days: int = 1095, bits: int = 3072) -> KeyPair:
+SP_ORGANIZATION = "saml2-sp"
+
+
+def create_self_signed_key_pair(common_name: str, days: int = 1095, bits: int = 3072,
+                                organization: str | None = None, uri: str | None = None) -> KeyPair:
+    """An RSA key and a self-signed certificate.
+
+    The subject is ``CN=<common_name>`` and, with ``organization``,
+    ``O=<organization>``; ``uri`` (a service provider's entityID) is a
+    subjectAltName URI. The CLI names every SP certificate that way, never by
+    a bare host such as CN=localhost.
+    """
     private_key = rsa.generate_private_key(public_exponent=65537, key_size=bits)
-    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common_name)])
+    attributes = [x509.NameAttribute(NameOID.COMMON_NAME, common_name)]
+    if organization:
+        attributes.append(x509.NameAttribute(NameOID.ORGANIZATION_NAME, organization))
+    name = x509.Name(attributes)
     not_before = datetime.now(timezone.utc) - timedelta(seconds=60)
     not_after = not_before + timedelta(days=days)
     certificate = (
@@ -59,8 +73,11 @@ def create_self_signed_key_pair(common_name: str, days: int = 1095, bits: int = 
             ),
             critical=True,
         )
-        .sign(private_key, hashes.SHA256())
     )
+    if uri:
+        certificate = certificate.add_extension(
+            x509.SubjectAlternativeName([x509.UniformResourceIdentifier(uri)]), critical=False)
+    certificate = certificate.sign(private_key, hashes.SHA256())
     private_pem = private_key.private_bytes(
         serialization.Encoding.PEM,
         serialization.PrivateFormat.PKCS8,

@@ -47,6 +47,24 @@ class MemorySessionIndex:
         with self._lock:
             self._sessions.pop(local_id, None)
 
+    def take(self, local_id: str):
+        """Remove ``local_id`` and return it, even when it has already expired."""
+        with self._lock:
+            return self._sessions.pop(local_id, None)
+
+    def contains(self, local_id: str | None) -> bool:
+        """Whether ``local_id`` is tracked and has not expired. Does not remove it."""
+        if local_id is None:
+            return False
+        with self._lock:
+            found = self._sessions.get(local_id)
+            if found is None:
+                return False
+            expires = found.get("expires_at")
+            if expires is None:
+                return True
+            return _ms(expires) > int(datetime.now(timezone.utc).timestamp() * 1000)
+
     def _find(self, match) -> list[str]:
         now = int(datetime.now(timezone.utc).timestamp() * 1000)
         out = []

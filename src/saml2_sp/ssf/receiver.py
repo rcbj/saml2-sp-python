@@ -15,6 +15,7 @@ from saml2_sp.ssf.jws import verify_compact_jws
 from saml2_sp.ssf.session_index import MemorySessionIndex, tracked_from
 
 POLL_METHOD = "urn:ietf:rfc:8936"
+MAX_SUBJECT_CALLS = 1000
 
 
 class _Log:
@@ -58,22 +59,72 @@ class SignalsReceiver:
         self._keys: list = []
         self._keys_at = 0.0
         self._timer: threading.Timer | None = None
+        self._timer_lock = threading.Lock()
         self._running = False
         self._ack: list[str] = []
         self._errs: dict = {}
         self._handlers: dict[str, list] = {}
         self._inflight = None
         self._gate = threading.Lock()
+        self._pep = None
+        self._add_subjects = True
+        self._subject_calls: list[tuple] = []
+        # Held across a change to the index, the check of who else is
+        # signed in, and the queueing of the Add or Remove Subject it causes,
+        # so the queue's order is the index's: the last call queued for a
+        # person always matches whether they are still signed in.
+        self._subject_lock = threading.RLock()
+        self._subject_error: str | None = None
+        self._pep_stream = None
 
     @property
     def stream(self):
         return self._stream
 
+    @property
+    def session_index(self):
+        return self._index
+
+    @property
+    def subject_error(self) -> str | None:
+        """The last Add/Remove Subject refusal or failure. Never fatal, never retried."""
+        return self._subject_error
+
+    def events_requested(self) -> list[str]:
+        """The event types this receiver asks its stream for."""
+        return list(self._events_requested)
+
+    @staticmethod
+    def add_subjects_setting(ssf) -> bool:
+        """What an ``ssf`` block's ``addSubjects`` says: true when absent."""
+        if not isinstance(ssf, dict) or "addSubjects" not in ssf or ssf.get("addSubjects") is None:
+            return True
+        value = ssf.get("addSubjects")
+        if not isinstance(value, bool):
+            raise SamlError("config", "ssf.addSubjects must be true or false")
+        return value
+
+    def pep(self, pep):
+        """The embedded PEP. Policy events are wired when ``start`` runs, and only when it wants them."""
+        self._pep = pep
+        return self
+
+    def add_subjects(self, add_subjects: bool):
+        """Whether sign-in and sign-out send Add Subject and Remove Subject. On unless set false."""
+        self._add_subjects = bool(add_subjects)
+        return self
+
     def track(self, local_id: str, login, expires_at=None) -> None:
-        self._index.add(tracked_from(local_id, login, self._subject_attribute, expires_at))
+        record = tracked_from(local_id, login, self._subject_attribute, expires_at)
+        with self._subject_lock:
+            self._index.add(record)
+            if not self._add_subjects:
+                return
+            for kind, value in _identifiers(record):
+                self._queue_subject(True, kind, value)
 
     def untrack(self, local_id: str) -> None:
-        self._index.remove(local_id)
+        self._forget(local_id)
 
     def on(self, event_type: str, handler):
         self._handlers.setdefault(event_type, []).append(handler)
@@ -127,7 +178,7 @@ class SignalsReceiver:
             all_streams = body if isinstance(body, list) else ([body] if body else [])
             mine = next((item for item in all_streams if isinstance(item, dict) and (item.get("delivery") or {}).get("method") == POLL_METHOD and item.get("stream_id")), None)
             if mine:
-                return mine
+                return self._with_requested_events(mine, endpoint)
         elif listed["status"] != 404:
             raise SamlError("ssf", f"listing the streams at {endpoint} answered {listed['status']}: {json.dumps(listed['json'])[:300]}")
         created_body = {"delivery": {"method": POLL_METHOD}, "events_requested": self._events_requested}
@@ -142,21 +193,29 @@ class SignalsReceiver:
     def start(self) -> None:
         if self._running:
             return
+        self._arm_pep()
         self._config = self._discover()
         self._jwks(True)
         self._stream = self._ensure_stream()
+        self._report_stream_at_start()
         if not (self._stream.get("delivery") or {}).get("endpoint_url"):
             raise SamlError("ssf", "the stream has no poll endpoint_url")
         self._running = True
+        self._queue_application_subject()
         delivered = self._stream.get("events_delivered") or []
         self._log.info(f"ssf: polling stream {self._stream.get('stream_id')} at {self._stream['delivery']['endpoint_url']}, delivering {len(delivered)} event type(s)")
         self._iteration()
 
     def stop(self) -> None:
-        self._running = False
-        if self._timer is not None:
-            self._timer.cancel()
-            self._timer = None
+        # Under _timer_lock, so a poll finishing now cannot arm a timer after
+        # this cancels the last one.
+        with self._timer_lock:
+            self._running = False
+            if self._timer is not None:
+                self._timer.cancel()
+                self._timer = None
+        if self._pep is not None:
+            self._set_pep_stream("down")
 
     def _iteration(self) -> None:
         if not self._running:
@@ -168,11 +227,12 @@ class SignalsReceiver:
         except Exception as err:
             self._log.warn(f"ssf: poll failed: {err}")
             delay = min(self._poll_interval_ms * 4, 60_000)
-        if self._running:
-            timer = threading.Timer(delay / 1000, self._iteration)
-            timer.daemon = True
-            self._timer = timer
-            timer.start()
+        with self._timer_lock:
+            if self._running:
+                timer = threading.Timer(delay / 1000, self._iteration)
+                timer.daemon = True
+                self._timer = timer
+                timer.start()
 
     def poll_once(self) -> bool:
         with self._gate:
@@ -192,9 +252,11 @@ class SignalsReceiver:
         try:
             result = self._poll_now()
             box["result"] = result
+            self._report_pep_stream(True)
             return result
         except Exception as err:
             box["error"] = err
+            self._report_pep_stream(False)
             raise
         finally:
             with self._gate:
@@ -202,6 +264,7 @@ class SignalsReceiver:
             event.set()
 
     def _poll_now(self) -> bool:
+        self._send_subject_calls()
         url = self._stream["delivery"]["endpoint_url"]
         ack = self._ack
         self._ack = []
@@ -275,7 +338,7 @@ class SignalsReceiver:
                     event.ended = False
                 if event.ended:
                     for local_id in sessions:
-                        self._index.remove(local_id)
+                        self._forget(local_id)
             for handler in [*(self._handlers.get(event_type) or []), *(self._handlers.get("*") or [])]:
                 try:
                     handler(event)
@@ -305,3 +368,191 @@ class SignalsReceiver:
         reply = self._call("POST", endpoint, body)
         if reply["status"] not in (200, 204):
             raise SamlError("ssf", f"verification answered {reply['status']}")
+
+    def _with_requested_events(self, found: dict, endpoint: str) -> dict:
+        """PATCH a stream that predates an event type this receiver asks for now.
+
+        A transmitter that refuses leaves the stream as it was; the receiver still starts.
+        """
+        requested = _string_list(found.get("events_requested"))
+        if requested is None:
+            requested = _string_list(found.get("events_delivered"))
+        if requested is None:
+            return found
+        missing = [event for event in self._events_requested if event not in requested]
+        if not missing:
+            return found
+        stream_id = str(found.get("stream_id"))
+        merged = [*requested, *missing]
+        added = ", ".join(missing)
+        try:
+            patched = self._call("PATCH", endpoint, {"stream_id": stream_id, "events_requested": merged})
+            body = patched["json"]
+            if patched["status"] == 200 and isinstance(body, dict) and stream_id == str(body.get("stream_id")):
+                if "delivery" not in body and found.get("delivery") is not None:
+                    body["delivery"] = found["delivery"]
+                return body
+            self._log.error(f"ssf: adding {added} to stream {stream_id} answered {patched['status']}: {_clip(patched['json'])}")
+        except Exception as err:
+            self._log.error(f"ssf: adding {added} to stream {stream_id} failed: {err}")
+        return found
+
+    def _arm_pep(self) -> None:
+        if self._pep is None:
+            return
+        from saml2_sp.pep import key_thumbprint, on_policy_event, policies_changed_event, same_thumbprint, wants_events
+        tls_key = self._tls.get("key") if isinstance(self._tls, dict) else None
+        thumbprint = key_thumbprint(self._pep)
+        if tls_key and same_thumbprint(tls_key, thumbprint):
+            raise SamlError("config", "the receiver's TLS client key (ssf.clientKey, or the SP's privateKey it falls back to) is pep.assertionKey; the PEP needs a key of its own")
+        if not wants_events(self._pep):
+            self._pep = None
+            return
+        event_type = policies_changed_event()
+        if event_type not in self._events_requested:
+            self._events_requested.append(event_type)
+        bound = self._pep
+
+        def deliver(event) -> None:
+            try:
+                on_policy_event(bound, event.payload)
+            except Exception as err:
+                self._log.error(f"ssf: the PEP refused a policy event (the SET is still acknowledged): {err}")
+
+        self.on(event_type, deliver)
+
+    def _report_stream_at_start(self) -> None:
+        if self._pep is None:
+            return
+        delivered = _listed(self._stream.get("events_delivered"))
+        requested = _listed(self._stream.get("events_requested"))
+        carried = delivered if delivered is not None else requested if requested is not None else True
+        state = "requested" if carried else "excluded"
+        self._pep_stream = state
+        self._set_pep_stream(state)
+
+    def _report_pep_stream(self, ok: bool) -> None:
+        if self._pep is None:
+            return
+        if ok:
+            if self._pep_stream is not None:
+                self._set_pep_stream(self._pep_stream)
+        else:
+            self._set_pep_stream("down")
+
+    def _set_pep_stream(self, state: str) -> None:
+        try:
+            from saml2_sp.pep import set_event_stream, stream_name, stream_state
+            value = stream_state(state)
+            set_event_stream(self._pep, value)
+        except Exception as err:
+            label = state
+            try:
+                from saml2_sp.pep import stream_name as name_of
+                label = name_of(state) if not isinstance(state, str) else state
+            except Exception:
+                pass
+            self._log.warn(f"ssf: the PEP was not told the stream is {label}: {err}")
+
+    def _queue_application_subject(self) -> None:
+        if not self._add_subjects or self._pep is None:
+            return
+        from saml2_sp.pep import pep_config
+        application = getattr(pep_config(self._pep), "application", None) or ""
+        if not application:
+            return
+        with self._subject_lock:
+            self._subject_calls.insert(0, (True, "opaque", application))
+
+    def _forget(self, local_id: str) -> None:
+        with self._subject_lock:
+            record = self._index.take(local_id)
+            if record is None or not self._add_subjects:
+                return
+            for kind, value in _identifiers(record):
+                others = self._index.by_email(value) if kind == "email" else self._index.by_person(value)
+                if not others:
+                    self._queue_subject(False, kind, value)
+
+    def _queue_subject(self, add: bool, kind: str, value: str) -> None:
+        with self._subject_lock:
+            if len(self._subject_calls) >= MAX_SUBJECT_CALLS:
+                self._subject_calls.pop(0)
+                self._log.warn("ssf: too many Add/Remove Subject calls waiting for the transmitter; dropped the oldest")
+            self._subject_calls.append((add, kind, value))
+
+    def _send_subject_calls(self) -> None:
+        config = self._config or {}
+        add_endpoint = str(config.get("add_subject_endpoint") or "")
+        remove_endpoint = str(config.get("remove_subject_endpoint") or "")
+        issuer = str(config.get("issuer") or "")
+        stream_id = "" if not self._stream or self._stream.get("stream_id") is None else str(self._stream.get("stream_id"))
+        if not stream_id:
+            return
+        with self._subject_lock:
+            calls = list(self._subject_calls)
+            self._subject_calls.clear()
+        for add, kind, value in calls:
+            endpoint = add_endpoint if add else remove_endpoint
+            what = "adding" if add else "removing"
+            if not endpoint:
+                continue
+            subject = {"format": kind}
+            if kind == "email":
+                subject["email"] = value
+            elif kind == "opaque":
+                subject["id"] = value
+            else:
+                subject["iss"] = issuer
+                subject["sub"] = value
+            body = {"stream_id": stream_id, "subject": subject}
+            if add:
+                body["verified"] = True
+            unexpected = True
+            try:
+                reply = self._call("POST", endpoint, body)
+                if reply["status"] in (200, 204):
+                    continue
+                if reply["status"] == 403:
+                    unexpected = False
+                    line = f"ssf: {what} an {kind} subject on stream {stream_id} was refused (403; the transmitter may know no active session for it yet); not retried"
+                else:
+                    line = f"ssf: {what} an {kind} subject on stream {stream_id} answered {reply['status']}: {_clip(reply['json'])}"
+            except Exception as err:
+                line = f"ssf: {what} an {kind} subject on stream {stream_id} failed: {err}"
+            if unexpected:
+                self._log.error(line)
+            else:
+                self._log.warn(line)
+            self._subject_error = line
+
+
+def _identifiers(record: dict) -> list[tuple[str, str]]:
+    out = []
+    person = record.get("person")
+    email = record.get("email")
+    if person:
+        out.append(("iss_sub", person))
+    if email:
+        out.append(("email", email))
+    return out
+
+
+def _string_list(value) -> list[str] | None:
+    if not isinstance(value, list):
+        return None
+    return [str(item) for item in value]
+
+
+def _listed(events) -> bool | None:
+    """Whether the event list carries the policy event, or None when it is not a list."""
+    if not isinstance(events, list):
+        return None
+    from saml2_sp.pep import policies_changed_event
+    wanted = policies_changed_event()
+    return any(str(item) == wanted for item in events)
+
+
+def _clip(value) -> str:
+    text = value if isinstance(value, str) else json.dumps(value)
+    return text[:300]

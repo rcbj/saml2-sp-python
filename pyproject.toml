@@ -1,25 +1,28 @@
 [project]
 name = "saml2-sp"
 version = "0.1.1"
-description = "Server-side SAML 2.0 service provider: signed AuthnRequests, HTTP-POST, HTTP-Redirect and HTTP-Artifact responses, encrypted assertions, and a Shared Signals poll receiver."
+description = "Server-side SAML 2.0 service provider: signed AuthnRequests, HTTP-POST, HTTP-Redirect and HTTP-Artifact responses, encrypted assertions, a Shared Signals poll receiver, and an embedded iya-sts remote PEP."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
 authors = [{ name = "Iya CyberSecurity Solutions, LLC" }]
 dependencies = [
-  "cryptography>=42",
-  "lxml>=5",
+  "cryptography>=50.0.2",
+  "lxml>=6.1.3",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8"]
+dev = ["pytest>=9.2.0"]
+# The embedded iya-sts PEP, optional as Rust's pep feature is. The exact
+# commit is pinned in requirements-pep.txt: PyPI refuses a git URL here.
+pep = ["iya-pep"]
 
 [project.scripts]
 saml2-sp = "saml2_sp.cli:main"
 
 [build-system]
-requires = ["setuptools>=77"]
+requires = ["setuptools>=84.2.1"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]

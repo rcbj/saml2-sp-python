@@ -9,7 +9,7 @@ import math
 import os
 import re
 
-from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
 from saml2_sp.errors import SamlError
 from saml2_sp.x509util import certificate_pem, load_certificate, load_private_key, private_key_pem
@@ -29,6 +29,31 @@ class ResolvedConfig:
 
     def __contains__(self, key: object) -> bool:
         return key in self.__dict__
+
+    def ssf_tls(self) -> dict:
+        """The TLS options for the Shared Signals receiver's calls to the
+        transmitter, as ``SignalsReceiver(tls=...)`` takes them.
+
+        Its own client certificate and key (``ssf.clientCertificate`` and
+        ``ssf.clientKey``, e.g. one the identity provider's realm issued to
+        the application), else this service provider's key pair, which also
+        signs AuthnRequests and decrypts assertions. ``idpCa`` is the trust
+        anchor either way. As Rust's ``Config::ssf_tls``.
+        """
+        cert = getattr(self, "ssf_client_certificate", None)
+        key = getattr(self, "ssf_client_key", None)
+        if not cert or not key:
+            cert = getattr(self, "certificate_pem", None)
+            key = getattr(self, "private_key_pem", None)
+        tls: dict = {"cert": cert, "key": key}
+        ca = getattr(self, "idp_ca", None)
+        if ca:
+            tls["ca"] = ca
+        return tls
+
+    def ssf_client_is_separate(self) -> bool:
+        """Whether the receiver has a TLS client identity of its own rather than the SP key pair."""
+        return bool(getattr(self, "ssf_client_certificate", None) and getattr(self, "ssf_client_key", None))
 
 
 def _expand(value: str) -> str:
@@ -135,13 +160,70 @@ def resolve_config(config: dict, base_dir: str | None = None) -> ResolvedConfig:
     }
     if config.get("signals") is False:
         fields["signals"] = False
+    idp_ca = None
     if config.get("idpCa"):
-        fields["idp_ca"] = material(config["idpCa"], base, "idpCa")
+        idp_ca = material(config["idpCa"], base, "idpCa")
+        fields["idp_ca"] = idp_ca
+    from saml2_sp.pep import section as pep_section
+    pep = pep_section(config, base, idp_ca)
+    if pep is not None:
+        fields["pep"] = pep
+    pair = _ssf_client(config.get("ssf"), base)
+    if pair is not None:
+        fields["ssf_client_certificate"] = pair[0]
+        fields["ssf_client_key"] = pair[1]
     if config.get("idpEntityId"):
         fields["idp_entity_id"] = config["idpEntityId"]
     if config.get("nameIdFormat"):
         fields["name_id_format"] = config["nameIdFormat"]
     return ResolvedConfig(**fields)
+
+
+def _ssf_text(block: dict, name: str) -> str | None:
+    value = block.get(name)
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise SamlError("config", f"ssf.{name} must be a PEM, a file path or a placeholder")
+    text = value.strip()
+    return text or None
+
+
+def _ssf_client(ssf, base: str) -> tuple[str, str] | None:
+    """``ssf.clientCertificate`` and ``ssf.clientKey``: both or neither.
+
+    PEM text, a path relative to the configuration, or a placeholder. The pair
+    must parse as a certificate and a PKCS#8 key (RSA or EC). A key that is
+    not the certificate's is refused by the TLS handshake, not here.
+    """
+    if not isinstance(ssf, dict):
+        return None
+    cert = _ssf_text(ssf, "clientCertificate")
+    key = _ssf_text(ssf, "clientKey")
+    if cert is None and key is None:
+        return None
+    if cert is None or key is None:
+        raise SamlError("config", "ssf.clientCertificate and ssf.clientKey go together: give both, or neither to use the SP key pair")
+    cert_pem = material(cert, base, "ssf.clientCertificate")
+    key_pem = material(key, base, "ssf.clientKey")
+    _require_tls_client_identity(cert_pem, key_pem)
+    return cert_pem, key_pem
+
+
+def _require_tls_client_identity(cert_pem: str, key_pem: str) -> None:
+    try:
+        certificates = load_certificate(cert_pem)
+        if certificates is None:
+            raise ValueError("no certificate")
+        if "BEGIN PRIVATE KEY" not in key_pem:
+            raise ValueError("the key is not PKCS#8")
+        key = load_private_key(key_pem)
+        if not isinstance(key, (rsa.RSAPrivateKey, ec.EllipticCurvePrivateKey)):
+            raise ValueError("the key is not RSA or EC")
+    except SamlError:
+        raise
+    except Exception as err:
+        raise SamlError("config", f"ssf.clientCertificate and ssf.clientKey are not a usable TLS client identity: {err}") from err
 
 
 def read_config_file(path: str, overrides: dict | None = None) -> ResolvedConfig:
