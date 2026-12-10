@@ -48,7 +48,7 @@ The SP key pair is RSA-3072, 1095 days, `saml2-sp generate-keys`, `demo/generate
 
 ### The embedded PEP's credentials
 
-The service account is `pep-saml-demo` (`--pep-name`), no password, group `remote-peps`. The PEP key is EC P-256, `pep.assertionKey` → `demo/generated/pep-key.pem` (0600, out of the image). Its thumbprint must differ from `privateKey` and from `ssf.clientKey`.
+The service account is `pep-saml2-sp-python-demo` (`--pep-name`), no password, group `remote-peps`. The PEP key is EC P-256, `pep.assertionKey` → `demo/generated/pep-key.pem` (0600, out of the image). Its thumbprint must differ from `privateKey` and from `ssf.clientKey`.
 
 ### Install-time only
 

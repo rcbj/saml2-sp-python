@@ -57,7 +57,7 @@ def test_registers_from_the_metadata_document(directory):
     assert create["path"].endswith("/admin-api/applications/create")
     assert create["body"] == {
         "identifier": "http://localhost:3000/saml/metadata",
-        "name": "saml2-sp demo",
+        "name": "saml2-sp-python demo",
         "protocols": ["saml2"],
         "fields": {"samlSpMetadata": "<md:EntityDescriptor/>"},
     }
@@ -144,7 +144,7 @@ def test_takes_its_options_and_refuses_plain_http():
     with pytest.raises(SystemExit, match="Unknown argument"):
         parse_args(["--bogus"], {})
     assert parse_args(["--pep"], {}).pep == "local"
-    assert parse_args(["--pep"], {}).pep_name == "pep-saml-demo"
+    assert parse_args(["--pep"], {}).pep_name == "pep-saml2-sp-python-demo"
     central = parse_args(["--pep", "central", "--pep-name", "pep-other"], {})
     assert central.pep == "central"
     assert central.pep_name == "pep-other"
@@ -209,7 +209,7 @@ def test_orders_policy_and_the_pep_plan(directory):
     assert "samlspdemolocked" in locked
     assert "integerGreaterThan" not in locked
     files = files_of(str(directory / "saml.json"))
-    lines = "\n".join(pep_plan(files, "https://localhost:8081", "pep-saml-demo", "local"))
+    lines = "\n".join(pep_plan(files, "https://localhost:8081", "pep-saml2-sp-python-demo", "local"))
     assert "issue-pep-credential" in lines
     assert "subject.acr -> urn:example:acr" in lines
     assert "generated/pep-key.pem" in lines
