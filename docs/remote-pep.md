@@ -11,7 +11,7 @@ The PEP never permits by default. A decision is a Permit, a Deny or Unavailable,
 | | `central` | `local` |
 |---|---|---|
 | Who decides | iya-sts, per request (`POST /access/v1/evaluation`) | this process, with the PEP's own XACML engine |
-| Dependency | `iya_pep`, the optional `pep` extra pinned to one commit in `requirements-pep.txt`; not vendored | the same package. `local` is the default mode |
+| Dependency | `iya_pep`, the optional `pep` extra, `iya-pep>=0.1.0` from PyPI, pinned to `iya-pep==0.1.0` in `requirements-pep.txt`; not vendored | the same package. `local` is the default mode |
 | Latency | one HTTPS round trip per decision | none after the first pull |
 | When iya-sts is down | every decision is Unavailable, and the Permit cache (if on) is emptied | decisions continue with the policies held |
 | Policy changes | at once | on the `pep-policies-changed` event, or the next poll |
@@ -68,7 +68,7 @@ If the application's entry restricts its Shared Signals streams with `ssfAllowed
 pip install "saml2-sp[pep]" -r requirements-pep.txt
 ```
 
-`requirements-pep.txt` pins `iya-pep` to one iya-pep-python commit (`git+https://github.com/rcbj/iya-pep-python.git@<sha>`), never a branch. The extra names the package without the URL because PyPI refuses a package whose metadata names one, and iya-pep is not on PyPI. Both images install the extra from that pin. Without the package, the library builds and works, and a configuration with a `pep` section is refused at load: `pep is configured, and the iya-pep package is not installed: install the optional iya-pep package: pip install "saml2-sp[pep]" -r requirements-pep.txt ...`. A failed fetch is not retried. Do not run pytest on the host.
+iya-pep is on PyPI. The extra names the lowest release that works (`iya-pep>=0.1.0`), and `requirements-pep.txt` pins the release this library is tested with (`iya-pep==0.1.0`), by version, never a git commit or a branch. Both images install the extra from that pin. Without the package, the library builds and works, and a configuration with a `pep` section is refused at load: `pep is configured, and the iya-pep package is not installed: install the optional iya-pep package: pip install "saml2-sp[pep]" -r requirements-pep.txt ...`. A failed fetch is not retried. Do not run pytest on the host.
 
 There is no Cargo-style feature. A `pep` section is ignored only when it is absent. A section that names no `mode` is `local`.
 
@@ -220,7 +220,7 @@ The PEP's credential is the same in both modes: a certified key and a DPoP-bound
 
 Both modes must give the same answer to the same question. This library holds itself to that with `src/authzen/cases.json`: the catalogue rows and policies it needs, and one case per SAML sign-in, access and the answer your application would see. They cover Permit, Deny and NotApplicable; a missing claim and an undeclared one; undeclared resource, nested and context members; obligations declared and not; an ended session (`decide_session`); a processing error (Unavailable); and an application that enforces fine-grained authorization.
 
-- `docker build --target test .` runs the cases through a `local` PEP against a stub PDP serving the table. The wiring tests (subject id, section defaults, the two key refusals, a Deny for an untracked or expired session, and `http_status()`) run in that image too. The PEP tests import `iya_pep` outright, so none of them skips. The image installs it from the pin before pytest, and `tests/test_pep_pin.py` checks that the installed package is the pinned commit.
+- `docker build --target test .` runs the cases through a `local` PEP against a stub PDP serving the table. The wiring tests (subject id, section defaults, the two key refusals, a Deny for an untracked or expired session, and `http_status()`) run in that image too. The PEP tests import `iya_pep` outright, so none of them skips. The image installs it from the pin before pytest, and `tests/test_pep_pin.py` checks that the installed package is the pinned release, from PyPI.
 - `python3 scripts/live_authzen.py` (with `IYA_STS_IMAGE` or `IYA_STS_URL`) provisions a fresh iya-sts, with two PEPs, one per mode, and asks every case of both. It fails when central and local differ, or either differs from the table. Its ports are `LIVE_STS_PORT` (18518) and `LIVE_DEMO_PORT` (18618, which only names the SP). The phase runs inside the demo image (`scripts/authzen_phase.py`). Nothing runs pytest on the host.
 
 ## The demo
