@@ -7,7 +7,7 @@
 # commit requirements-pep.txt pins (never a branch). git is how pip fetches
 # it; a failed fetch is not retried and fails the build, because the PEP
 # tests need the package and a suite that skips them is not a pass.
-FROM python:3.11-slim AS test
+FROM python:3.15-slim AS test
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
@@ -19,7 +19,7 @@ COPY demo demo
 RUN pip install --no-cache-dir -r requirements-pep.txt ".[dev,pep]" \
  && pytest
 
-FROM python:3.11-slim AS build
+FROM python:3.15-slim AS build
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
@@ -27,7 +27,7 @@ COPY pyproject.toml README.md LICENSE requirements-pep.txt ./
 COPY src src
 RUN pip install --no-cache-dir -r requirements-pep.txt ".[pep]"
 
-FROM python:3.11-slim
+FROM python:3.15-slim
 WORKDIR /app
 COPY --from=build /usr/local /usr/local
 COPY pyproject.toml README.md LICENSE requirements-pep.txt ./
