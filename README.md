@@ -43,7 +43,7 @@ The receiver discovers the transmitter, keeps one poll stream (`urn:ietf:rfc:893
 
 ## Remote PEP
 
-A `pep` section builds an embedded PEP from [`iya-pep`](https://github.com/rcbj/iya-pep-python) after the identity provider's metadata is read. The package is optional, the `pep` extra, pinned to one iya-pep-python commit in `requirements-pep.txt`: `pip install "saml2-sp[pep]" -r requirements-pep.txt`. PyPI refuses a git URL in a package's metadata, so the extra names the package and that file names the commit. Without the package the library builds and works, and a `pep` section is refused at load with `pep is configured, and the iya-pep package is not installed` and how to install it. The section is off unless present. A missing `mode` is `local`. `http_status()` is 200 for a Permit and 403 for a Deny and for Unavailable. The subject's id is `SamlLogin.username()`, else the NameID. `decide_session` denies an untracked or expired session without asking the engine. The receiver asks the stream for `pep-policies-changed` when the PEP wants events, tells the PEP whether the stream is up, and adds the application as an opaque subject it never removes. [docs/remote-pep.md](docs/remote-pep.md) is the full guide.
+A `pep` section builds an embedded PEP from [`iya-pep`](https://github.com/rcbj/iya-pep-python) after the identity provider's metadata is read. The package is optional, the `pep` extra: `pip install "saml2-sp[pep]"` installs an `iya-pep` release from PyPI, and `-r requirements-pep.txt` pins the one this library is tested with (`iya-pep==0.1.0`). Without the package the library builds and works, and a `pep` section is refused at load with `pep is configured, and the iya-pep package is not installed` and how to install it. The section is off unless present. A missing `mode` is `local`. `http_status()` is 200 for a Permit and 403 for a Deny and for Unavailable. The subject's id is `SamlLogin.username()`, else the NameID. `decide_session` denies an untracked or expired session without asking the engine. The receiver asks the stream for `pep-policies-changed` when the PEP wants events, tells the PEP whether the stream is up, and adds the application as an opaque subject it never removes. [docs/remote-pep.md](docs/remote-pep.md) is the full guide.
 
 ```bash
 docker compose build
@@ -111,7 +111,7 @@ docker build --target test .
 
 `tests/test_concurrency.py` is the concurrency suite: barrier-started threads over many rounds for the replay cache, the session index, Shared Signals ordering, and the demo with several browsers.
 
-The suite runs in a container. The `test` stage installs the `pep` extra with `iya-pep` at the commit `requirements-pep.txt` pins, before pytest, and the PEP tests import it outright, so none of them skips. That fetch is not retried. The demo image installs the same pin.
+The suite runs in a container. The `test` stage installs the `pep` extra with `iya-pep` at the release `requirements-pep.txt` pins, before pytest, and the PEP tests import it outright, so none of them skips. That fetch is not retried. The demo image installs the same pin.
 
 The tests sign, encrypt, and decrypt with `cryptography` and exclusive canonicalization from `lxml`. They include a stub identity provider, a stub transmitter, and a stub PDP for the embedded PEP. Those stub tests do not start iya-sts.
 
