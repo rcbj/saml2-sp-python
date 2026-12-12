@@ -13,6 +13,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding
 
 from saml2_sp.errors import SamlError
+from saml2_sp.sigalgs import verify_xml_signature
 from saml2_sp.signature import QUERY_SIGNATURE_ALGORITHMS, RSA_SHA256
 from saml2_sp.xml import escape_xml
 
@@ -81,8 +82,7 @@ def read_redirect(raw_query: str, param: str, certs: list) -> dict:
     if "Signature" not in raw:
         return {"xml": xml, "relay_state": relay_state, "signed": False}
     sig_alg = uri_unescape(raw.get("SigAlg", ""))
-    hash_name = QUERY_SIGNATURE_ALGORITHMS.get(sig_alg)
-    if not hash_name:
+    if sig_alg not in QUERY_SIGNATURE_ALGORITHMS:
         raise SamlError("signature", f"the query is signed with {sig_alg or '(no SigAlg)'}, which is refused")
     signed_parts = [f"{param}={message}"]
     if "RelayState" in raw:
@@ -93,13 +93,11 @@ def read_redirect(raw_query: str, param: str, certs: list) -> dict:
         sig_bytes = base64.b64decode(uri_unescape(raw["Signature"]))
     except Exception as err:
         raise SamlError("signature", "the query string signature does not verify against the identity provider's certificate") from err
-    hash_alg = {"sha256": hashes.SHA256(), "sha384": hashes.SHA384(), "sha512": hashes.SHA512()}[hash_name]
+    # The XML-signature verifier: the SigAlg decides the key type (RSA of 2048 bits or more, EC on
+    # P-256 or stronger, the exact ML-DSA or SLH-DSA key), never the certificate.
     for cert in certs:
-        try:
-            cert.public_key().verify(sig_bytes, data, padding.PKCS1v15(), hash_alg)
+        if verify_xml_signature(cert, sig_alg, data, sig_bytes):
             return {"xml": xml, "relay_state": relay_state, "signed": True}
-        except Exception:
-            continue
     raise SamlError("signature", "the query string signature does not verify against the identity provider's certificate")
 
 

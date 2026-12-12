@@ -7,7 +7,8 @@ that arrived beside it. A signature is accepted only as an enveloped signature o
 
 SignatureMethod: rsa-sha256/384/512, ecdsa-sha256/384 (raw r || s; DER is also read), ml-dsa-44/65/87
 and slh-dsa-sha2-128s (pure, empty context), verified with the configured certificate's key (sigalgs).
-The HTTP-Redirect query signature stays RSA (QUERY_SIGNATURE_ALGORITHMS).
+The HTTP-Redirect query signature (SigAlg) takes the same methods through the same verifier
+(QUERY_SIGNATURE_ALGORITHMS is SIGNATURE_ALGORITHMS).
 """
 
 from __future__ import annotations
@@ -30,14 +31,11 @@ C14N = "http://www.w3.org/TR/2001/REC-xml-c14n-20010315"
 C14N_COMMENTS = "http://www.w3.org/TR/2001/REC-xml-c14n-20010315#WithComments"
 ENVELOPED = "http://www.w3.org/2000/09/xmldsig#enveloped-signature"
 
-# The HTTP-Redirect binding's SigAlg values (RSA PKCS#1 v1.5) and the hash each names.
-QUERY_SIGNATURE_ALGORITHMS = {
-    "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256": "sha256",
-    "http://www.w3.org/2001/04/xmldsig-more#rsa-sha384": "sha384",
-    "http://www.w3.org/2001/04/xmldsig-more#rsa-sha512": "sha512",
-}
 # XML Signature methods: SignatureMethod URI -> short name (rsa-sha256, ecdsa-sha384, ml-dsa-65, ...).
 SIGNATURE_ALGORITHMS = {uri: xml_signature_name(uri) for uri in XML_SIGNATURE_METHODS}
+# The HTTP-Redirect binding's SigAlg values: exactly the XML Signature methods, verified by the same
+# sigalgs.verify_xml_signature (key type bound to the method, RSA 2048 bits or more).
+QUERY_SIGNATURE_ALGORITHMS = SIGNATURE_ALGORITHMS
 DIGEST_ALGORITHMS = {
     "http://www.w3.org/2001/04/xmlenc#sha256": "sha256",
     "http://www.w3.org/2001/04/xmldsig-more#sha384": "sha384",
