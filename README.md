@@ -43,31 +43,53 @@ The receiver discovers the transmitter, keeps one poll stream (`urn:ietf:rfc:893
 
 ## Signature algorithms
 
-`src/saml2_sp/sigalgs.py` verifies every signature iya-sts can put on what this library receives. The verifier picks the algorithm from its own list and the key, never from the token alone: the key's `kty` must fit, an `EC` key's `crv` must be the algorithm's curve, and an `AKP` key's `alg` must name the algorithm.
+`src/saml2_sp/sigalgs.py` verifies every signature iya-sts can put on what this library receives: the Security Event Tokens the Shared Signals receiver polls (`ssf/jws.py`, `verify_compact_jws`) and the XML Signature on a Response, an Assertion and an ArtifactResponse (`signature.py`, `verify_signed`). The algorithm is taken from the library's own list and must fit the key; it is never taken from the token alone.
 
-Security Event Tokens are verified with these. HMAC and `none` are refused.
+| Algorithm | Kind | Verified on | Notes |
+|---|---|---|---|
+| `RS256` | JWS, RSASSA-PKCS1-v1_5 SHA-256 | Security Event Tokens | `RSA` key, 2048 bits or more |
+| `RS384` | JWS, RSASSA-PKCS1-v1_5 SHA-384 | Security Event Tokens | `RSA` key, 2048 bits or more |
+| `RS512` | JWS, RSASSA-PKCS1-v1_5 SHA-512 | Security Event Tokens | `RSA` key, 2048 bits or more |
+| `PS256` | JWS, RSASSA-PSS SHA-256 | Security Event Tokens | `RSA` key, 2048 bits or more; salt = hash length |
+| `PS384` | JWS, RSASSA-PSS SHA-384 | Security Event Tokens | `RSA` key, 2048 bits or more; salt = hash length |
+| `PS512` | JWS, RSASSA-PSS SHA-512 | Security Event Tokens | `RSA` key, 2048 bits or more; salt = hash length |
+| `ES256` | JWS, ECDSA P-256 SHA-256 | Security Event Tokens | `EC` key on `P-256`; signature `r \|\| s`, never DER |
+| `ES384` | JWS, ECDSA P-384 SHA-384 | Security Event Tokens | `EC` key on `P-384`; `r \|\| s` |
+| `ES512` | JWS, ECDSA P-521 SHA-512 | Security Event Tokens | `EC` key on `P-521`; `r \|\| s` |
+| `ES256K` | JWS, ECDSA secp256k1 SHA-256 (RFC 8812) | Security Event Tokens | `EC` key on `secp256k1`; `r \|\| s` |
+| `EdDSA` | JWS, EdDSA (RFC 8037) | Security Event Tokens | `OKP` key; its `crv` decides: Ed25519, or Ed448 with an empty context |
+| `Ed25519` | JWS, EdDSA on Ed25519 (RFC 9864) | Security Event Tokens | `OKP` key with `crv` `Ed25519` only. iya-sts does not sign with this name; the test signs one locally |
+| `ML-DSA-44` | JWS, ML-DSA (FIPS 204, RFC 9964) | Security Event Tokens | `AKP` key whose `alg` is `ML-DSA-44`; pure, empty context |
+| `ML-DSA-65` | JWS, ML-DSA (FIPS 204, RFC 9964) | Security Event Tokens | `AKP` key, `alg` `ML-DSA-65`; pure, empty context |
+| `ML-DSA-87` | JWS, ML-DSA (FIPS 204, RFC 9964) | Security Event Tokens | `AKP` key, `alg` `ML-DSA-87`; pure, empty context |
+| `SLH-DSA-SHA2-128s` | JWS, SLH-DSA (FIPS 205) | Security Event Tokens | `AKP` key, `alg` `SLH-DSA-SHA2-128s`; pure, empty context |
+| `SLH-DSA-SHAKE-128s` | JWS, SLH-DSA (FIPS 205) | Security Event Tokens | `AKP` key, `alg` `SLH-DSA-SHAKE-128s`; pure, empty context |
+| `ML-DSA-44-ES256` | JWS, composite ML-DSA-44 + ECDSA P-256 | Security Event Tokens | `AKP` key; -07 and -03 encodings |
+| `ML-DSA-65-ES256` | JWS, composite ML-DSA-65 + ECDSA P-256 | Security Event Tokens | `AKP` key; -07 and -03 encodings |
+| `ML-DSA-65-ES384` | JWS, composite ML-DSA-65 + ECDSA P-384 | Security Event Tokens | `AKP` key; a -07 name; either ECDSA encoding is read |
+| `ML-DSA-87-ES384` | JWS, composite ML-DSA-87 + ECDSA P-384 | Security Event Tokens | `AKP` key; -07 and -03 encodings |
+| `ML-DSA-44-Ed25519` | JWS, composite ML-DSA-44 + Ed25519 | Security Event Tokens | `AKP` key |
+| `ML-DSA-65-Ed25519` | JWS, composite ML-DSA-65 + Ed25519 | Security Event Tokens | `AKP` key; a -03 name |
+| `ML-DSA-87-Ed448` | JWS, composite ML-DSA-87 + Ed448 | Security Event Tokens | `AKP` key; a -03 name; SHAKE256 pre-hash, 64 octets |
+| `http://www.w3.org/2001/04/xmldsig-more#rsa-sha256` | XML Signature, RSA PKCS#1 v1.5 SHA-256 | Response, Assertion, ArtifactResponse | RSA certificate key, 2048 bits or more |
+| `http://www.w3.org/2001/04/xmldsig-more#rsa-sha384` | XML Signature, RSA PKCS#1 v1.5 SHA-384 | Response, Assertion, ArtifactResponse | RSA, 2048 bits or more |
+| `http://www.w3.org/2001/04/xmldsig-more#rsa-sha512` | XML Signature, RSA PKCS#1 v1.5 SHA-512 | Response, Assertion, ArtifactResponse | RSA, 2048 bits or more |
+| `http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256` | XML Signature, ECDSA SHA-256 | Response, Assertion, ArtifactResponse | EC P-256, P-384 or P-521; raw `r \|\| s` (DER is also read). See rcbj/iya-sts#2692 below |
+| `http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha384` | XML Signature, ECDSA SHA-384 | Response, Assertion, ArtifactResponse | EC P-256, P-384 or P-521; raw `r \|\| s` (DER is also read). See rcbj/iya-sts#2692 below |
+| `http://www.w3.org/2026/08/xmldsig-more#ml-dsa-44` | XML Signature, ML-DSA-44 | Response, Assertion, ArtifactResponse | ML-DSA-44 certificate key (RFC 9881); pure, empty context |
+| `http://www.w3.org/2026/08/xmldsig-more#ml-dsa-65` | XML Signature, ML-DSA-65 | Response, Assertion, ArtifactResponse | ML-DSA-65 certificate key; pure, empty context |
+| `http://www.w3.org/2026/08/xmldsig-more#ml-dsa-87` | XML Signature, ML-DSA-87 | Response, Assertion, ArtifactResponse | ML-DSA-87 certificate key; pure, empty context |
+| `http://www.w3.org/2026/08/xmldsig-more#slh-dsa-sha2-128s` | XML Signature, SLH-DSA-SHA2-128s | Response, Assertion, ArtifactResponse | SLH-DSA-SHA2-128s certificate key (RFC 9909); pure, empty context |
 
-| Family | `alg` | Key |
-|---|---|---|
-| RSA | `RS256` `RS384` `RS512` `PS256` `PS384` `PS512` (PSS salt = hash length) | `RSA`, 2048 bits or more |
-| ECDSA | `ES256` `ES384` `ES512` `ES256K`; signature `r \|\| s`, never DER | `EC` on `P-256`, `P-384`, `P-521`, `secp256k1` |
-| EdDSA | `EdDSA` (RFC 8037): the key's `crv` decides, Ed25519 or Ed448 (empty context); `Ed25519` (RFC 9864) on an Ed25519 key only | `OKP` |
-| ML-DSA (FIPS 204, RFC 9964) | `ML-DSA-44` `ML-DSA-65` `ML-DSA-87`, pure, empty context | `AKP` |
-| SLH-DSA (FIPS 205) | `SLH-DSA-SHA2-128s` `SLH-DSA-SHAKE-128s`, pure, empty context | `AKP` |
-| Composite ML-DSA (draft-ietf-jose-pq-composite-sigs-07 and -03) | `ML-DSA-44-ES256` `ML-DSA-65-ES256` `ML-DSA-65-ES384` `ML-DSA-87-ES384` `ML-DSA-44-Ed25519` `ML-DSA-65-Ed25519` `ML-DSA-87-Ed448`; both halves must verify; the -07 (`0x04` point, DER) and -03 (`x \|\| y`, `r \|\| s`) ECDSA encodings are both read | `AKP` |
-
-XML signatures (Responses, assertions and ArtifactResponses) are checked with the identity provider certificate from the configuration or metadata, never the certificate in `KeyInfo`:
-
-| SignatureMethod | Certificate key | SignatureValue |
-|---|---|---|
-| `http://www.w3.org/2001/04/xmldsig-more#rsa-sha256`, `#rsa-sha384`, `#rsa-sha512` | RSA, 2048 bits or more | PKCS#1 v1.5 |
-| `http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256`, `#ecdsa-sha384` | EC P-256, P-384 or P-521 | raw `r \|\| s` (DER is also read) |
-| `http://www.w3.org/2026/08/xmldsig-more#ml-dsa-44`, `#ml-dsa-65`, `#ml-dsa-87` | ML-DSA (RFC 9881) | pure, empty context |
-| `http://www.w3.org/2026/08/xmldsig-more#slh-dsa-sha2-128s` | SLH-DSA-SHA2-128s (RFC 9909) | pure, empty context |
-
-The post-quantum URIs come from draft-eastlake-rfc9231bis-xmlsec-uris-11 and may change. SHA-1 is refused. A Reference that lists no canonicalization Transform (iya-sts's ECDSA signatures list only `enveloped-signature`) is canonicalized with inclusive Canonical XML 1.0, as XMLDSig says.
-
-ML-DSA, ECDSA, EdDSA and RSA are the `cryptography` package's (47 or later has ML-DSA with a context string). SLH-DSA is [`pqcrypto`](https://pypi.org/project/pqcrypto/) (Apache-2.0), because `cryptography` has no SLH-DSA. `tests/test_signature_algorithms.py` runs every vector in `tests/fixtures/sig-interop` (made by iya-sts's signer) through the library's public verification path and fails if a listed algorithm has no passing vector.
+- **Certificates.** XML signatures are checked with the identity provider's signing certificates from the configuration or metadata, never with the certificate in `KeyInfo` alone. Metadata accepts any certificate that parses; the key must then fit the SignatureMethod: RSA of 2048 bits or more, EC on P-256, P-384 or P-521 (any of the three with either ECDSA method), ML-DSA-44/65/87 (OIDs `2.16.840.1.101.3.4.3.17`–`.19`) or SLH-DSA-SHA2-128s (`2.16.840.1.101.3.4.3.20`), parameters absent. DigestMethod is SHA-256, SHA-384 or SHA-512.
+- **HTTP-Redirect binding.** A `SAMLResponse` received on HTTP-Redirect is narrower. Its query signature (`SigAlg`) must be `http://www.w3.org/2001/04/xmldsig-more#rsa-sha256`, `#rsa-sha384` or `#rsa-sha512` (`QUERY_SIGNATURE_ALGORITHMS`), verified as RSA PKCS#1 v1.5 with the identity provider's certificates. Any other `SigAlg` is refused, and this check sets no minimum RSA key size. The XML signatures inside that Response are then checked as in the table. Everything the service provider signs uses `rsa-sha256` with its own RSA key: the HTTP-Redirect `AuthnRequest` query, and the enveloped signature on an HTTP-POST `AuthnRequest` and on the SOAP `ArtifactResolve` (exclusive c14n, SHA-256 digest).
+- **Composites.** The draft-ietf-jose-pq-composite-sigs-07 and -03 encodings are both read (-07: `0x04` point and DER ECDSA; -03: `x || y` and `r || s`), and both halves must verify. `ML-DSA-65-Ed25519` and `ML-DSA-87-Ed448` are -03 names that -07 dropped. Registered names: `ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87` (RFC 9964), `ES256K` (RFC 8812), `EdDSA` (RFC 8037), `Ed25519` (RFC 9864). The `SLH-DSA-*` JWS names and the seven composite names are draft names. The post-quantum XML URIs come from an individual draft, draft-eastlake-rfc9231bis-xmlsec-uris-11, and may change.
+- **Keys.** A SET's key comes from the transmitter's JWKS: by `kid` when the header has one, `use` `sig` or absent, `alg` absent or equal. The key must fit the algorithm: `kty`, the EC curve, the OKP `crv`, the AKP `alg`. RSA under 2048 bits, or with an even exponent or one below 3, is refused.
+- **Refused.** An unsigned SET, `alg` `none`, `HS256`/`HS384`/`HS512`, any name not in the table (including `Ed448`, `ESP256`, `ESP384`, `ESP512`), a `crit` header, and every SHA-1 XML method (`rsa-sha1`, `ecdsa-sha1`).
+- **Canonicalization.** A Reference that lists no canonicalization Transform is canonicalized with inclusive Canonical XML 1.0, as XMLDSig section 4.4.3.2 says.
+- **rcbj/iya-sts#2692.** iya-sts's ECDSA XML signatures list only the `enveloped-signature` Transform and omit exclusive c14n. Until #2692 is fixed, an ECDSA-signed assertion from iya-sts fails its digest once it is nested in a Response, because inclusive c14n then carries the Response's namespace declarations. An ECDSA-signed Response, which is the document root, verifies. This library follows XML Signature and does not work around it.
+- **Runtime.** Python 3.11 or later (the Docker images use 3.15). RSA, ECDSA, EdDSA and ML-DSA are `cryptography` 50.0.2 or later (Apache-2.0 or BSD-3-Clause). SLH-DSA is `pqcrypto` 1.0.0 or later (Apache-2.0), because `cryptography` has no SLH-DSA. XML is `lxml` 6.1.3 or later (BSD-3-Clause).
+- **Interop.** `tests/test_signature_algorithms.py` runs every vector in `tests/fixtures/sig-interop` (made by iya-sts's signer) through `verify_compact_jws` and `verify_signed`: every valid one verifies and every altered one is refused. `test_every_listed_jws_algorithm_has_a_passing_case` and `test_every_listed_xml_method_has_a_passing_vector` fail if an allowed algorithm has nothing that verifies.
 
 ## Remote PEP
 
