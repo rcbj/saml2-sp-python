@@ -8,7 +8,9 @@ Python service provider for SAML 2.0 Web Browser SSO, plus a Shared Signals poll
 
 `signals` omitted or `true` keeps the receiver available and is omitted from the resolved configuration. `false` does not start a receiver and does not require transmitter metadata, and the resolved configuration includes `signals: false`. A non-boolean raises `signals must be true or false`. The flag does not change the AuthnRequest: SAML does not send OAuth scopes.
 
-Request bindings are `redirect` and `post`. Response bindings are `post`, `redirect`, and `artifact`. Artifact resolution is a signed SOAP `ArtifactResolve`. HTTP-Redirect query signatures use RSA-SHA256 (`http://www.w3.org/2001/04/xmldsig-more#rsa-sha256`). Success is `urn:oasis:names:tc:SAML:2.0:status:Success`. `saml2-sp generate-keys` writes a self-signed RSA certificate.
+Request bindings are `redirect` and `post`. Response bindings are `post`, `redirect`, and `artifact`. Artifact resolution is a signed SOAP `ArtifactResolve`. HTTP-Redirect query signatures use RSA (`http://www.w3.org/2001/04/xmldsig-more#rsa-sha256`, `QUERY_SIGNATURE_ALGORITHMS`). Success is `urn:oasis:names:tc:SAML:2.0:status:Success`. `saml2-sp generate-keys` writes a self-signed RSA certificate.
+
+`sigalgs.py` verifies every signature iya-sts can send: Security Event Tokens (RS/PS/ES 256/384/512, ES256K, EdDSA on Ed25519 and Ed448, Ed25519, ML-DSA-44/65/87, SLH-DSA-SHA2/SHAKE-128s, the seven composite ML-DSA algorithms) and XML signatures (rsa-sha256/384/512, ecdsa-sha256/384 with raw r||s, ml-dsa-44/65/87 and slh-dsa-sha2-128s, by the configured certificate; a Reference with no c14n Transform is canonicalized inclusively). SLH-DSA comes from `pqcrypto`, the rest from `cryptography` 47 or later. `tests/test_signature_algorithms.py` runs the iya-sts interop vectors in `tests/fixtures/sig-interop`.
 
 ## Tests
 

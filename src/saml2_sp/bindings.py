@@ -13,7 +13,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding
 
 from saml2_sp.errors import SamlError
-from saml2_sp.signature import RSA_SHA256, SIGNATURE_ALGORITHMS
+from saml2_sp.signature import QUERY_SIGNATURE_ALGORITHMS, RSA_SHA256
 from saml2_sp.xml import escape_xml
 
 MAX_INFLATED = 1024 * 1024
@@ -81,7 +81,7 @@ def read_redirect(raw_query: str, param: str, certs: list) -> dict:
     if "Signature" not in raw:
         return {"xml": xml, "relay_state": relay_state, "signed": False}
     sig_alg = uri_unescape(raw.get("SigAlg", ""))
-    hash_name = SIGNATURE_ALGORITHMS.get(sig_alg)
+    hash_name = QUERY_SIGNATURE_ALGORITHMS.get(sig_alg)
     if not hash_name:
         raise SamlError("signature", f"the query is signed with {sig_alg or '(no SigAlg)'}, which is refused")
     signed_parts = [f"{param}={message}"]
