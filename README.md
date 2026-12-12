@@ -41,6 +41,34 @@ receiver.start()
 
 The receiver discovers the transmitter, keeps one poll stream (`urn:ietf:rfc:8936`), and verifies each Security Event Token against the published JWKS. By default a session ends on `session-revoked`, `account-disabled`, `account-purged`, `credential-compromise`, and `sessions-revoked`.
 
+## Signature algorithms
+
+`src/saml2_sp/sigalgs.py` verifies every signature iya-sts can put on what this library receives. The verifier picks the algorithm from its own list and the key, never from the token alone: the key's `kty` must fit, an `EC` key's `crv` must be the algorithm's curve, and an `AKP` key's `alg` must name the algorithm.
+
+Security Event Tokens are verified with these. HMAC and `none` are refused.
+
+| Family | `alg` | Key |
+|---|---|---|
+| RSA | `RS256` `RS384` `RS512` `PS256` `PS384` `PS512` (PSS salt = hash length) | `RSA`, 2048 bits or more |
+| ECDSA | `ES256` `ES384` `ES512` `ES256K`; signature `r \|\| s`, never DER | `EC` on `P-256`, `P-384`, `P-521`, `secp256k1` |
+| EdDSA | `EdDSA` (RFC 8037): the key's `crv` decides, Ed25519 or Ed448 (empty context); `Ed25519` (RFC 9864) on an Ed25519 key only | `OKP` |
+| ML-DSA (FIPS 204, RFC 9964) | `ML-DSA-44` `ML-DSA-65` `ML-DSA-87`, pure, empty context | `AKP` |
+| SLH-DSA (FIPS 205) | `SLH-DSA-SHA2-128s` `SLH-DSA-SHAKE-128s`, pure, empty context | `AKP` |
+| Composite ML-DSA (draft-ietf-jose-pq-composite-sigs-07 and -03) | `ML-DSA-44-ES256` `ML-DSA-65-ES256` `ML-DSA-65-ES384` `ML-DSA-87-ES384` `ML-DSA-44-Ed25519` `ML-DSA-65-Ed25519` `ML-DSA-87-Ed448`; both halves must verify; the -07 (`0x04` point, DER) and -03 (`x \|\| y`, `r \|\| s`) ECDSA encodings are both read | `AKP` |
+
+XML signatures (Responses, assertions and ArtifactResponses) are checked with the identity provider certificate from the configuration or metadata, never the certificate in `KeyInfo`:
+
+| SignatureMethod | Certificate key | SignatureValue |
+|---|---|---|
+| `http://www.w3.org/2001/04/xmldsig-more#rsa-sha256`, `#rsa-sha384`, `#rsa-sha512` | RSA, 2048 bits or more | PKCS#1 v1.5 |
+| `http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256`, `#ecdsa-sha384` | EC P-256, P-384 or P-521 | raw `r \|\| s` (DER is also read) |
+| `http://www.w3.org/2026/08/xmldsig-more#ml-dsa-44`, `#ml-dsa-65`, `#ml-dsa-87` | ML-DSA (RFC 9881) | pure, empty context |
+| `http://www.w3.org/2026/08/xmldsig-more#slh-dsa-sha2-128s` | SLH-DSA-SHA2-128s (RFC 9909) | pure, empty context |
+
+The post-quantum URIs come from draft-eastlake-rfc9231bis-xmlsec-uris-11 and may change. SHA-1 is refused. A Reference that lists no canonicalization Transform (iya-sts's ECDSA signatures list only `enveloped-signature`) is canonicalized with inclusive Canonical XML 1.0, as XMLDSig says.
+
+ML-DSA, ECDSA, EdDSA and RSA are the `cryptography` package's (47 or later has ML-DSA with a context string). SLH-DSA is [`pqcrypto`](https://pypi.org/project/pqcrypto/) (Apache-2.0), because `cryptography` has no SLH-DSA. `tests/test_signature_algorithms.py` runs every vector in `tests/fixtures/sig-interop` (made by iya-sts's signer) through the library's public verification path and fails if a listed algorithm has no passing vector.
+
 ## Remote PEP
 
 A `pep` section builds an embedded PEP from [`iya-pep`](https://github.com/rcbj/iya-pep-python) after the identity provider's metadata is read. The package is optional, the `pep` extra: `pip install "saml2-sp[pep]"` installs an `iya-pep` release from PyPI, and `-r requirements-pep.txt` pins the one this library is tested with (`iya-pep==0.1.0`). Without the package the library builds and works, and a `pep` section is refused at load with `pep is configured, and the iya-pep package is not installed` and how to install it. The section is off unless present. A missing `mode` is `local`. `http_status()` is 200 for a Permit and 403 for a Deny and for Unavailable. The subject's id is `SamlLogin.username()`, else the NameID. `decide_session` denies an untracked or expired session without asking the engine. The receiver asks the stream for `pep-policies-changed` when the PEP wants events, tells the PEP whether the stream is up, and adds the application as an opaque subject it never removes. [docs/remote-pep.md](docs/remote-pep.md) is the full guide.
