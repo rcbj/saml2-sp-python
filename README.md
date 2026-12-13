@@ -43,6 +43,8 @@ The receiver discovers the transmitter, keeps one poll stream (`urn:ietf:rfc:893
 
 ## Signature algorithms
 
+### Verified
+
 `src/saml2_sp/sigalgs.py` verifies every signature iya-sts can put on what this library receives: the Security Event Tokens the Shared Signals receiver polls (`ssf/jws.py`, `verify_compact_jws`) and the XML Signature on a Response, an Assertion and an ArtifactResponse (`signature.py`, `verify_signed`). The algorithm is taken from the library's own list and must fit the key; it is never taken from the token alone.
 
 | Algorithm | Kind | Verified on | Notes |
@@ -90,6 +92,36 @@ The receiver discovers the transmitter, keeps one poll stream (`urn:ietf:rfc:893
 - **rcbj/iya-sts#2692.** iya-sts's ECDSA XML signatures list only the `enveloped-signature` Transform and omit exclusive c14n. Until #2692 is fixed, an ECDSA-signed assertion from iya-sts fails its digest once it is nested in a Response, because inclusive c14n then carries the Response's namespace declarations. An ECDSA-signed Response, which is the document root, verifies. This library follows XML Signature and does not work around it.
 - **Runtime.** Python 3.11 or later (the Docker images use 3.15). RSA, ECDSA, EdDSA and ML-DSA are `cryptography` 50.0.2 or later (Apache-2.0 or BSD-3-Clause). SLH-DSA is `pqcrypto` 1.0.0 or later (Apache-2.0), because `cryptography` has no SLH-DSA. XML is `lxml` 6.1.3 or later (BSD-3-Clause).
 - **Interop.** `tests/test_signature_algorithms.py` runs every vector in `tests/fixtures/sig-interop` (made by iya-sts's signer) through `verify_compact_jws` and `verify_signed`: every valid one verifies and every altered one is refused. `test_every_listed_jws_algorithm_has_a_passing_case` and `test_every_listed_xml_method_has_a_passing_vector` fail if an allowed algorithm has nothing that verifies.
+
+### Signed by the library
+
+The service provider signs with `privateKey`, which must be an RSA key matching `certificate` (`config.py`; no minimum size is enforced on it, and `saml2-sp generate-keys` makes 3072 bits). Every signature is RSA PKCS#1 v1.5 with SHA-256; nothing else is offered and there is no option to choose another.
+
+| What is signed | Algorithms offered | Default | Key types / sizes | How it is chosen (config option) |
+|---|---|---|---|---|
+| `AuthnRequest` on HTTP-Redirect: the query signature (`bindings.redirect_query`) | `SigAlg` `http://www.w3.org/2001/04/xmldsig-more#rsa-sha256` only | Always signed | RSA (`privateKey`) | `requestBinding` `redirect`, or `login(request_binding="redirect")`. The signed octets are `SAMLRequest=…&RelayState=…&SigAlg=…` as sent; no XML signature is put in the deflated message |
+| `AuthnRequest` on HTTP-POST: an enveloped XML Signature (`signature.sign_enveloped`) | SignatureMethod `http://www.w3.org/2001/04/xmldsig-more#rsa-sha256`; CanonicalizationMethod `http://www.w3.org/2001/10/xml-exc-c14n#`; one Reference `#<ID>` with Transforms `http://www.w3.org/2000/09/xmldsig#enveloped-signature` and `http://www.w3.org/2001/10/xml-exc-c14n#`; DigestMethod `http://www.w3.org/2001/04/xmlenc#sha256`; `KeyInfo` carries the `X509Certificate` | Always signed | RSA (`privateKey`) | `requestBinding` `post`, or `login(request_binding="post")`. The `ds:Signature` goes right after `saml:Issuer` |
+| `ArtifactResolve` in the SOAP back-channel request (`artifact.resolve_artifact`) | As for the HTTP-POST `AuthnRequest` | Always signed | RSA (`privateKey`) | Used whenever a `SAMLart` arrives (`responseBinding` `artifact`) |
+| The self-signed certificate written by `saml2-sp generate-keys` (`x509util.create_self_signed_key_pair`) | `sha256WithRSAEncryption` | — | A new RSA key, 3072 bits | CLI only |
+| The TLS client handshake to the Shared Signals transmitter (mutual TLS) | Whatever Python's `ssl` (OpenSSL) negotiates for the key | — | `ssf.clientKey`: RSA or EC, PKCS#8 (the demo's is EC P-256); or else the SP key pair | `ssf.clientCertificate` and `ssf.clientKey` |
+
+Not signed: the SP metadata (`metadata.write_sp_metadata`, which declares `AuthnRequestsSigned="true"`). The library has no Single Logout, so it makes no `LogoutRequest` or `LogoutResponse`. The optional embedded PEP (`pep` section, the `iya-pep` package) signs its own assertion and DPoP proofs with `pep.assertionKey`; that is `iya-pep`'s signing, and this library only refuses a PEP key that is `privateKey` or `ssf.clientKey`.
+
+## Encryption algorithms
+
+The library decrypts; it encrypts nothing. Decryption is `src/saml2_sp/encryption.py` (`decrypt_element`, `_unwrap_key`) with `privateKey` (RSA).
+
+| What | Key management (key transport) | Content encryption | Refused | Config |
+|---|---|---|---|---|
+| `saml:EncryptedAssertion` in a `Response` (`response.py`; exactly one assertion, plain or encrypted, per `Response`) | `http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p` and `http://www.w3.org/2009/xmlenc11#rsa-oaep`, RSA-OAEP with the OAEP `ds:DigestMethod` `http://www.w3.org/2000/09/xmldsig#sha1` (the default when absent), `http://www.w3.org/2001/04/xmlenc#sha256`, `http://www.w3.org/2001/04/xmldsig-more#sha384` or `http://www.w3.org/2001/04/xmlenc#sha512`. For `xmlenc11#rsa-oaep` the `xenc11:MGF` is `http://www.w3.org/2009/xmlenc11#mgf1sha1` (default), `#mgf1sha256`, `#mgf1sha384` or `#mgf1sha512`; `rsa-oaep-mgf1p` always uses MGF1-SHA-1. The OAEP digest and the MGF1 hash must be the same. No OAEP label. The first `xenc:EncryptedKey` inside the element is used | `http://www.w3.org/2009/xmlenc11#aes128-gcm`, `#aes192-gcm`, `#aes256-gcm` (12-byte IV, 16-byte tag); `http://www.w3.org/2001/04/xmlenc#aes128-cbc`, `#aes192-cbc`, `#aes256-cbc` (16-byte IV, XML Encryption padding). The unwrapped key must be the cipher's length | RSA PKCS#1 v1.5 (`http://www.w3.org/2001/04/xmlenc#rsa-1_5`) and every other key transport; key agreement (ECDH-ES, DH) and AES key wrap (`kw-aes*`); an OAEP digest whose MGF1 hash differs (so `rsa-oaep-mgf1p` with a SHA-256 digest, and `xmlenc11#rsa-oaep` with a SHA-256 digest but no matching `MGF`, are refused); 3DES and every other content algorithm; an `EncryptedKey` reached only by `RetrievalMethod` or held elsewhere; a bare `xenc:EncryptedData` not wrapped in one of these three elements | `privateKey` and `certificate`. `wantAssertionsEncrypted` (default `false`) refuses an unencrypted assertion |
+| `saml:EncryptedID` in the assertion's `Subject` (`response.py`) | As above | As above | As above | As above |
+| `saml:EncryptedAttribute` in an `AttributeStatement` (`response.py`) | As above | As above | As above | As above |
+
+**Encryption key in metadata.** `write_sp_metadata` publishes `certificate` twice, in `md:KeyDescriptor use="signing"` and `use="encryption"`; the encryption one lists `md:EncryptionMethod` `http://www.w3.org/2009/xmlenc11#aes256-gcm`, `http://www.w3.org/2009/xmlenc11#aes128-gcm`, `http://www.w3.org/2009/xmlenc11#rsa-oaep` and `http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p`, in that order. AES-CBC is accepted on receipt but not advertised.
+
+TLS (metadata URL, artifact resolution, Shared Signals) is the platform's: Python's `ssl` module over OpenSSL.
+
+**Other cryptography:** request and `ArtifactResolve` IDs are 20 random bytes (`os.urandom`); the artifact's `SourceID` is checked as SHA-1 of the IdP's entityID (SAML Bindings §3.6.4, an identifier, not a signature); the replay cache keys assertions by their `ID` (`replay.py`).
 
 ## Remote PEP
 

@@ -12,6 +12,8 @@ Request bindings are `redirect` and `post`. Response bindings are `post`, `redir
 
 Signature algorithms: README, [Signature algorithms](README.md#signature-algorithms), is the one list (every JWS `alg` and full XML SignatureMethod URI, certificate key types, the HTTP-Redirect `SigAlg` rule, runtime); keep it in step with `sigalgs.py` (`JWS_ALGS`, `XML_SIGNATURE_METHODS`) and `signature.py` (`QUERY_SIGNATURE_ALGORITHMS`). `tests/test_signature_algorithms.py` runs the iya-sts interop vectors in `tests/fixtures/sig-interop` and fails if a listed algorithm has no passing case. A Reference with no c14n Transform is canonicalized inclusively: do not "fix" rcbj/iya-sts#2692 (ECDSA assertions nested in a Response fail their digest) by assuming exclusive c14n.
 
+Signing and encryption: the same section's "Signed by the library" table (`AuthnRequest` and `ArtifactResolve`, RSA-SHA256 only: `bindings.redirect_query`, `signature.sign_enveloped`, `artifact.resolve_artifact`) and the README's [Encryption algorithms](README.md#encryption-algorithms) section (`encryption.py`: RSA-OAEP key transport with one hash for digest and MGF1, AES-GCM and AES-CBC content, PKCS#1 v1.5 refused; the metadata `EncryptionMethod` list in `metadata.py` `ENCRYPTION_METHODS`) are read from the code. Change them with it.
+
 ## Tests
 
 ```bash
