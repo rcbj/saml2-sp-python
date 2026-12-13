@@ -9,12 +9,10 @@ import re
 import zlib
 from urllib.parse import quote, unquote
 
-from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric import padding
 
 from saml2_sp.errors import SamlError
 from saml2_sp.sigalgs import verify_xml_signature
-from saml2_sp.signature import QUERY_SIGNATURE_ALGORITHMS, RSA_SHA256
+from saml2_sp.signature import QUERY_SIGNATURE_ALGORITHMS, signing_key_of
 from saml2_sp.xml import escape_xml
 
 MAX_INFLATED = 1024 * 1024
@@ -52,9 +50,10 @@ def redirect_query(param: str, xml: str, relay_state: str | None, key) -> str:
     parts = [f"{param}={uri_escape(encoded)}"]
     if relay_state is not None:
         parts.append(f"RelayState={uri_escape(relay_state)}")
-    parts.append(f"SigAlg={uri_escape(RSA_SHA256)}")
+    key = signing_key_of(key)
+    parts.append(f"SigAlg={uri_escape(key.method)}")
     signed = "&".join(parts)
-    signature = base64.b64encode(key.sign(signed.encode("utf-8"), padding.PKCS1v15(), hashes.SHA256())).decode("ascii")
+    signature = base64.b64encode(key.sign(signed.encode("utf-8"))).decode("ascii")
     return f"{signed}&Signature={uri_escape(signature)}"
 
 

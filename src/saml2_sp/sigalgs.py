@@ -277,12 +277,21 @@ XML_SIGNATURE_METHODS = {
     ML_DSA_87: ("ML-DSA-87", None),
     SLH_DSA_SHA2_128S: ("SLH-DSA-SHA2-128s", None),
 }
+ECDSA_SHA512 = "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha512"
+SLH_DSA_SHAKE_128S = "http://www.w3.org/2026/08/xmldsig-more#slh-dsa-shake-128s"
+# Methods this library signs with but does not accept from the identity provider (iya-sts signs
+# neither): verify_xml_signature checks them so the library's own signatures can be verified.
+XML_SIGNING_ONLY_METHODS = {
+    ECDSA_SHA512: ("ecdsa", "sha512"),
+    SLH_DSA_SHAKE_128S: ("SLH-DSA-SHAKE-128s", None),
+}
 # SPKI AlgorithmIdentifier OIDs (RFC 9881, RFC 9909) of the post-quantum certificate keys.
 _PQ_OIDS = {
     "ML-DSA-44": "2.16.840.1.101.3.4.3.17",
     "ML-DSA-65": "2.16.840.1.101.3.4.3.18",
     "ML-DSA-87": "2.16.840.1.101.3.4.3.19",
     "SLH-DSA-SHA2-128s": "2.16.840.1.101.3.4.3.20",
+    "SLH-DSA-SHAKE-128s": "2.16.840.1.101.3.4.3.26",
 }
 _XML_EC_CURVES = {ec.SECP256R1: 32, ec.SECP384R1: 48, ec.SECP521R1: 66}
 
@@ -354,7 +363,7 @@ def verify_xml_signature(cert: x509.Certificate, method: str, data: bytes, signa
     ML-DSA and SLH-DSA pure with an empty context. False for any other method or a key that does
     not fit the method.
     """
-    spec = XML_SIGNATURE_METHODS.get(method)
+    spec = XML_SIGNATURE_METHODS.get(method) or XML_SIGNING_ONLY_METHODS.get(method)
     if spec is None:
         return False
     kind, hash_name = spec

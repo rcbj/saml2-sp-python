@@ -140,7 +140,7 @@ def validate_response(received: dict, ctx: dict) -> SamlLogin:
     if len(plain) + len(encrypted) != 1:
         _invalid(f"the Response holds {len(plain) + len(encrypted)} assertions; exactly one is accepted")
     if encrypted:
-        assertion_xml = decrypt_element(encrypted[0], ctx["decryption_key"])
+        assertion_xml = decrypt_element(encrypted[0], ctx["decryption_key"], ctx.get("allow_cbc", False))
         doc = parse_xml(assertion_xml, "the decrypted assertion")
         assert_unique_ids(doc)
         assertion = doc
@@ -169,7 +169,7 @@ def validate_response(received: dict, ctx: dict) -> SamlLogin:
     name_id_el = child(subject, NS["saml"], "NameID")
     encrypted_id = child(subject, NS["saml"], "EncryptedID")
     if name_id_el is None and encrypted_id is not None:
-        name_id_el = parse_xml(decrypt_element(encrypted_id, ctx["decryption_key"]), "the decrypted NameID")
+        name_id_el = parse_xml(decrypt_element(encrypted_id, ctx["decryption_key"], ctx.get("allow_cbc", False)), "the decrypted NameID")
         if name_id_el.tag != f"{{{NS['saml']}}}NameID":
             _invalid("the EncryptedID does not hold a NameID")
     if name_id_el is None or not text(name_id_el):
@@ -239,7 +239,7 @@ def validate_response(received: dict, ctx: dict) -> SamlLogin:
     for statement in children(assertion, NS["saml"], "AttributeStatement"):
         decrypted = []
         for enc in children(statement, NS["saml"], "EncryptedAttribute"):
-            element = parse_xml(decrypt_element(enc, ctx["decryption_key"]), "the decrypted attribute")
+            element = parse_xml(decrypt_element(enc, ctx["decryption_key"], ctx.get("allow_cbc", False)), "the decrypted attribute")
             if element.tag != f"{{{NS['saml']}}}Attribute":
                 _invalid("an EncryptedAttribute does not hold an Attribute")
             decrypted.append(element)

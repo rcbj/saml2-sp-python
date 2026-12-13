@@ -143,6 +143,8 @@ class ServiceProvider:
             self.config.certificate,
             bool(self.config.want_assertions_signed),
             getattr(self.config, "name_id_format", None),
+            self.config.decryption_key,
+            self.config.allow_cbc_encryption,
         )
 
     def login(self, relay_state: str | None = None, force_authn: bool = False, is_passive: bool = False,
@@ -179,10 +181,10 @@ class ServiceProvider:
             f"{subject}{policy}</samlp:AuthnRequest>"
         )
         if binding == "redirect":
-            query = redirect_query("SAMLRequest", xml, relay_state, self.config.private_key)
+            query = redirect_query("SAMLRequest", xml, relay_state, self.config.signing_key)
             join = "&" if "?" in destination else "?"
             return LoginRequest(id=element_id, binding=binding, response_binding=response, url=f"{destination}{join}{query}", xml=xml)
-        signed = sign_enveloped(xml, element_id, self.config.private_key, self.config.certificate)
+        signed = sign_enveloped(xml, element_id, self.config.signing_key, self.config.certificate)
         fields = {"SAMLRequest": base64.b64encode(signed.encode("utf-8")).decode("ascii")}
         if relay_state is not None:
             fields["RelayState"] = relay_state
@@ -201,7 +203,8 @@ class ServiceProvider:
             "acs_url": self.config.acs_url,
             "idp_entity_id": idp.entity_id,
             "idp_certificates": idp.signing_certificates,
-            "decryption_key": self.config.private_key,
+            "decryption_key": self.config.decryption_key,
+            "allow_cbc": self.config.allow_cbc_encryption,
             "clock_skew_ms": self.config.clock_skew_ms,
             "want_assertions_signed": self.config.want_assertions_signed,
             "want_assertions_encrypted": self.config.want_assertions_encrypted,
@@ -217,7 +220,7 @@ class ServiceProvider:
                 "idp_entity_id": idp.entity_id,
                 "artifact_resolution_services": idp.artifact_resolution_services,
                 "idp_certificates": idp.signing_certificates,
-                "key": self.config.private_key,
+                "key": self.config.signing_key,
                 "certificate": self.config.certificate,
                 "tls": self._tls(),
             })

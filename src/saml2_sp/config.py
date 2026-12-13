@@ -12,6 +12,7 @@ import re
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
 from saml2_sp.errors import SamlError
+from saml2_sp.spkeys import _check_rsa, decryption_key_of, load_decryption_key, load_signing_key
 from saml2_sp.x509util import certificate_pem, load_certificate, load_private_key, private_key_pem
 
 _REQUEST = ("redirect", "post")
@@ -121,17 +122,43 @@ def resolve_config(config: dict, base_dir: str | None = None) -> ResolvedConfig:
     try:
         key_pem = material(config["privateKey"], base, "privateKey")
         cert_pem = material(config["certificate"], base, "certificate")
-        private_key = load_private_key(key_pem)
         certificate = load_certificate(cert_pem)
     except SamlError:
         raise
     except Exception as err:
         raise SamlError("config", f"the private key or certificate cannot be read: {err}") from err
-    if not isinstance(private_key, rsa.RSAPrivateKey):
-        kind = "ec" if private_key.__class__.__name__.lower().startswith("ec") else private_key.__class__.__name__
-        raise SamlError("config", f"the private key is {kind}; an RSA key is required")
-    if private_key.public_key().public_numbers() != certificate.public_key().public_numbers():
-        raise SamlError("config", "the certificate is not for the private key")
+    algorithm = config.get("signatureAlgorithm")
+    if algorithm is not None and not isinstance(algorithm, str):
+        raise SamlError("config", "signatureAlgorithm must be a string")
+    signing_key = load_signing_key(key_pem, certificate, algorithm)
+    private_key = signing_key.crypto_key
+    if signing_key.kty == "RSA":
+        _check_rsa(private_key, "privateKey")
+    has_key = config.get("encryptionKey") is not None
+    has_cert = config.get("encryptionCertificate") is not None
+    if has_key != has_cert:
+        raise SamlError("config", "encryptionKey and encryptionCertificate go together: give both, or neither to decrypt with privateKey")
+    if has_key:
+        if not isinstance(config["encryptionKey"], str) or not isinstance(config["encryptionCertificate"], str):
+            raise SamlError("config", "encryptionKey and encryptionCertificate must be a PEM, a file path or a placeholder")
+        try:
+            enc_key_pem = material(config["encryptionKey"], base, "encryptionKey")
+            enc_certificate = load_certificate(material(config["encryptionCertificate"], base, "encryptionCertificate"))
+        except SamlError:
+            raise
+        except Exception as err:
+            raise SamlError("config", f"the encryption key or certificate cannot be read: {err}") from err
+        decryption_key = load_decryption_key(enc_key_pem, enc_certificate)
+    elif signing_key.kty in ("RSA", "EC"):
+        decryption_key = decryption_key_of(private_key)
+        decryption_key.certificate = certificate
+    else:
+        decryption_key = None
+    allow_cbc = config.get("allowCbcEncryption", False)
+    if allow_cbc is None:
+        allow_cbc = False
+    if not isinstance(allow_cbc, bool):
+        raise SamlError("config", "allowCbcEncryption must be true or false")
     idp_metadata = config.get("idpMetadata")
     if not isinstance(idp_metadata, str) or not idp_metadata.strip():
         raise SamlError("config", "idpMetadata is required")
@@ -147,7 +174,10 @@ def resolve_config(config: dict, base_dir: str | None = None) -> ResolvedConfig:
         "entity_id": entity_id,
         "acs_url": acs_url,
         "private_key": private_key,
-        "private_key_pem": private_key_pem(private_key),
+        "private_key_pem": private_key_pem(private_key) if private_key is not None else key_pem,
+        "signing_key": signing_key,
+        "decryption_key": decryption_key,
+        "allow_cbc_encryption": allow_cbc,
         "certificate": certificate,
         "certificate_pem": certificate_pem(certificate),
         "idp_metadata": idp_metadata,
