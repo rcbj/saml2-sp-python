@@ -17,8 +17,6 @@ import base64
 import hashlib
 import hmac
 
-from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric import padding
 from lxml import etree
 
 from saml2_sp.errors import SamlError
@@ -198,9 +196,10 @@ def sign_enveloped(xml: str, element_id: str, key, certificate) -> str:
     target = _element_by_id(root, element_id)
     if target is None:
         raise SamlError("signature", f"no element has ID {element_id}")
+    key = signing_key_of(key, certificate)
     reference = etree.tostring(target, method="c14n", exclusive=True, with_comments=False)
-    digest = base64.b64encode(hashlib.sha256(reference).digest()).decode("ascii")
-    signature = _signature_element(element_id, digest, certificate)
+    digest = base64.b64encode(_HASH[key.digest_name](reference).digest()).decode("ascii")
+    signature = _signature_element(element_id, digest, certificate, key)
     issuer = None
     for candidate in children(target, NS["saml"], "Issuer"):
         issuer = candidate
@@ -211,19 +210,39 @@ def sign_enveloped(xml: str, element_id: str, key, certificate) -> str:
         target.insert(0, signature)
     signed_info = children(signature, NS["ds"], "SignedInfo")[0]
     signed_bytes = etree.tostring(signed_info, method="c14n", exclusive=True, with_comments=False)
-    value = base64.b64encode(key.sign(signed_bytes, padding.PKCS1v15(), hashes.SHA256())).decode("ascii")
+    value = base64.b64encode(key.sign(signed_bytes)).decode("ascii")
     children(signature, NS["ds"], "SignatureValue")[0].text = value
     return etree.tostring(root, encoding="unicode")
 
 
-def _signature_element(element_id: str, digest: str, certificate) -> etree._Element:
+def signing_key_of(key, certificate=None):
+    """A spkeys.SigningKey, or an RSA private key (2048 bits or more) as rsa-sha256."""
+    from saml2_sp.spkeys import SigningKey, load_signing_key
+    from saml2_sp.x509util import private_key_pem
+
+    if isinstance(key, SigningKey):
+        return key
+    if certificate is None:
+        from saml2_sp.signer import load_signer
+
+        try:
+            signer = load_signer(key)
+        except ValueError as err:
+            raise SamlError("signature", str(err)) from err
+        if signer.kty != "RSA":
+            raise SamlError("signature", "a bare key must be RSA; pass a SigningKey for any other")
+        return SigningKey("rsa-sha256", signer.with_alg("RS256"), None)
+    return load_signing_key(private_key_pem(key), certificate)
+
+
+def _signature_element(element_id: str, digest: str, certificate, key) -> etree._Element:
     nsmap = {"ds": NS["ds"]}
     signature = etree.Element(q(NS["ds"], "Signature"), nsmap=nsmap)
     signed_info = etree.SubElement(signature, q(NS["ds"], "SignedInfo"))
     c14n = etree.SubElement(signed_info, q(NS["ds"], "CanonicalizationMethod"))
     c14n.set("Algorithm", EXC_C14N)
     method = etree.SubElement(signed_info, q(NS["ds"], "SignatureMethod"))
-    method.set("Algorithm", RSA_SHA256)
+    method.set("Algorithm", key.method)
     ref = etree.SubElement(signed_info, q(NS["ds"], "Reference"))
     ref.set("URI", f"#{element_id}")
     transforms = etree.SubElement(ref, q(NS["ds"], "Transforms"))
@@ -232,7 +251,7 @@ def _signature_element(element_id: str, digest: str, certificate) -> etree._Elem
     exc = etree.SubElement(transforms, q(NS["ds"], "Transform"))
     exc.set("Algorithm", EXC_C14N)
     digest_method = etree.SubElement(ref, q(NS["ds"], "DigestMethod"))
-    digest_method.set("Algorithm", SHA256)
+    digest_method.set("Algorithm", key.digest)
     digest_value = etree.SubElement(ref, q(NS["ds"], "DigestValue"))
     digest_value.text = digest
     etree.SubElement(signature, q(NS["ds"], "SignatureValue"))

@@ -10,15 +10,25 @@ import sys
 
 from saml2_sp.config import resolve_config
 from saml2_sp.service_provider import ServiceProvider
-from saml2_sp.x509util import SP_ORGANIZATION, create_self_signed_key_pair
+from saml2_sp.x509util import (ENCRYPTION_KEY_ALGS, SIGNING_KEY_ALGS, SP_ORGANIZATION, create_encryption_key_pair,
+                               create_signing_key_pair, load_certificate)
 
 USAGE = """Usage:
-  saml2-sp generate-keys --config <saml.json> [--cn <name>] [--entity-id <url>] [--days <n>] [--bits <n>] [--force]
-  saml2-sp generate-keys --key <file> --cert <file> [--cn <name>] [--entity-id <url>] [--days <n>] [--bits <n>] [--force]
-      A new RSA key and a self-signed certificate, written where the configuration's privateKey and
-      certificate point (or to --key and --cert). Refuses to replace existing files without --force.
+  saml2-sp generate-keys --config <saml.json> [--alg <alg>] [--cn <name>] [--entity-id <url>] [--days <n>] [--bits <n>] [--force]
+  saml2-sp generate-keys --key <file> --cert <file> [--alg <alg>] [--cn <name>] [--entity-id <url>] [--days <n>] [--bits <n>] [--force]
+      A new signing key and a self-signed certificate, written where the configuration's privateKey
+      and certificate point (or to --key and --cert). --alg is rsa (default; --bits, default 3072),
+      ec-p256, ec-p384, ec-p521, ml-dsa-44, ml-dsa-65, ml-dsa-87, slh-dsa-sha2-128s or
+      slh-dsa-shake-128s. Refuses to replace existing files without --force.
       The subject is CN=<--cn, default 'saml2-sp service provider'>, O=saml2-sp, and the entityID
       (--entity-id, else the configuration's entityId) as a subjectAltName URI: never a bare host.
+
+  saml2-sp generate-encryption-keys --config <saml.json> [--alg <alg>] [--days <n>] [--force]
+  saml2-sp generate-encryption-keys --signing-key <file> --signing-cert <file> --key <file> --cert <file> [--alg <alg>] ...
+      A new decryption key and a certificate for it (keyUsage keyEncipherment) issued by the signing
+      certificate and key, written where encryptionKey and encryptionCertificate point (or --key and
+      --cert). --alg is ml-kem-768 (default), ml-kem-512, ml-kem-1024, rsa, ec-p256, ec-p384 or
+      ec-p521. An EC encryption key is not published in metadata (rcbj/iya-sts#2710).
 
   saml2-sp metadata --config <saml.json> [--out <file>] [--entity-id <url>] [--acs-url <url>]
       This service provider's SAML metadata, from the configuration and its certificate. Written to
@@ -70,8 +80,12 @@ def key_paths(args: dict) -> dict:
                 raise SystemExit(f"{config_path}'s {what} must be a file path for generate-keys to write to")
             return value if os.path.isabs(value) else os.path.abspath(os.path.join(base, value))
 
-        key = key or at(raw.get("privateKey"), "privateKey")
-        cert = cert or at(raw.get("certificate"), "certificate")
+        names = ("encryptionKey", "encryptionCertificate") if args.get("_encryption") else ("privateKey", "certificate")
+        key = key or at(raw.get(names[0]), names[0])
+        cert = cert or at(raw.get(names[1]), names[1])
+        if args.get("_encryption"):
+            args.setdefault("signing-key", at(raw.get("privateKey"), "privateKey"))
+            args.setdefault("signing-cert", at(raw.get("certificate"), "certificate"))
         if not entity_id and isinstance(raw.get("entityId"), str):
             entity_id = raw["entityId"]
     if not key or not cert:
@@ -92,7 +106,10 @@ def main(argv: list[str] | None = None) -> None:
     if not command or args.get("help") or command == "help":
         print(USAGE)
         return
-    if command == "generate-keys":
+    if command in ("generate-keys", "generate-encryption-keys"):
+        encryption = command == "generate-encryption-keys"
+        if encryption:
+            args["_encryption"] = True
         paths = key_paths(args)
         if not args.get("force") and (os.path.exists(paths["key"]) or os.path.exists(paths["cert"])):
             which = paths["key"] if os.path.exists(paths["key"]) else paths["cert"]
@@ -104,11 +121,31 @@ def main(argv: list[str] | None = None) -> None:
             raise SystemExit("--days must be a positive whole number")
         if bits is not None and bits not in (2048, 3072, 4096):
             raise SystemExit("--bits must be 2048, 3072 or 4096")
-        pair = create_self_signed_key_pair(paths["common_name"], days or 1095, bits or 3072,
-                                           SP_ORGANIZATION, paths["entity_id"])
+        alg = _str(args.get("alg")) or ("ml-kem-768" if encryption else "rsa")
+        try:
+            if encryption:
+                if alg not in ENCRYPTION_KEY_ALGS:
+                    raise SystemExit(f"--alg must be one of {', '.join(ENCRYPTION_KEY_ALGS)}")
+                if not _str(args.get("signing-key")) or not _str(args.get("signing-cert")):
+                    raise SystemExit(f"generate-encryption-keys needs --config, or --signing-key and --signing-cert\n\n{USAGE}")
+                with open(args["signing-key"], encoding="utf-8") as handle:
+                    signing_key = handle.read()
+                with open(args["signing-cert"], encoding="utf-8") as handle:
+                    signing_cert = load_certificate(handle.read())
+                common = _str(args.get("cn")) or "saml2-sp service provider encryption"
+                pair = create_encryption_key_pair(alg, common, signing_key, signing_cert, days or 1095,
+                                                  SP_ORGANIZATION, paths["entity_id"])
+                paths["common_name"] = common
+            else:
+                if alg not in SIGNING_KEY_ALGS:
+                    raise SystemExit(f"--alg must be one of {', '.join(SIGNING_KEY_ALGS)}")
+                pair = create_signing_key_pair(alg, paths["common_name"], days or 1095, SP_ORGANIZATION,
+                                               paths["entity_id"], bits or 3072)
+        except ValueError as err:
+            raise SystemExit(str(err)) from err
         _write(paths["key"], pair.private_key_pem, 0o600)
         _write(paths["cert"], pair.certificate_pem, 0o644)
-        print(f"Wrote the private key  {paths['key']} (mode 600)")
+        print(f"Wrote the private key  {paths['key']} (mode 600, {alg})")
         print(f"Wrote the certificate  {paths['cert']}")
         print(f"  subject   CN={paths['common_name']}, O={SP_ORGANIZATION}")
         if paths["entity_id"]:
