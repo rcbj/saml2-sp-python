@@ -9,11 +9,10 @@ import re
 import zlib
 from urllib.parse import quote, unquote
 
-from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric import padding
 
 from saml2_sp.errors import SamlError
-from saml2_sp.signature import RSA_SHA256, SIGNATURE_ALGORITHMS
+from saml2_sp.sigalgs import verify_xml_signature
+from saml2_sp.signature import QUERY_SIGNATURE_ALGORITHMS, signing_key_of
 from saml2_sp.xml import escape_xml
 
 MAX_INFLATED = 1024 * 1024
@@ -51,9 +50,10 @@ def redirect_query(param: str, xml: str, relay_state: str | None, key) -> str:
     parts = [f"{param}={uri_escape(encoded)}"]
     if relay_state is not None:
         parts.append(f"RelayState={uri_escape(relay_state)}")
-    parts.append(f"SigAlg={uri_escape(RSA_SHA256)}")
+    key = signing_key_of(key)
+    parts.append(f"SigAlg={uri_escape(key.method)}")
     signed = "&".join(parts)
-    signature = base64.b64encode(key.sign(signed.encode("utf-8"), padding.PKCS1v15(), hashes.SHA256())).decode("ascii")
+    signature = base64.b64encode(key.sign(signed.encode("utf-8"))).decode("ascii")
     return f"{signed}&Signature={uri_escape(signature)}"
 
 
@@ -81,8 +81,7 @@ def read_redirect(raw_query: str, param: str, certs: list) -> dict:
     if "Signature" not in raw:
         return {"xml": xml, "relay_state": relay_state, "signed": False}
     sig_alg = uri_unescape(raw.get("SigAlg", ""))
-    hash_name = SIGNATURE_ALGORITHMS.get(sig_alg)
-    if not hash_name:
+    if sig_alg not in QUERY_SIGNATURE_ALGORITHMS:
         raise SamlError("signature", f"the query is signed with {sig_alg or '(no SigAlg)'}, which is refused")
     signed_parts = [f"{param}={message}"]
     if "RelayState" in raw:
@@ -93,13 +92,11 @@ def read_redirect(raw_query: str, param: str, certs: list) -> dict:
         sig_bytes = base64.b64decode(uri_unescape(raw["Signature"]))
     except Exception as err:
         raise SamlError("signature", "the query string signature does not verify against the identity provider's certificate") from err
-    hash_alg = {"sha256": hashes.SHA256(), "sha384": hashes.SHA384(), "sha512": hashes.SHA512()}[hash_name]
+    # The XML-signature verifier: the SigAlg decides the key type (RSA of 2048 bits or more, EC on
+    # P-256 or stronger, the exact ML-DSA or SLH-DSA key), never the certificate.
     for cert in certs:
-        try:
-            cert.public_key().verify(sig_bytes, data, padding.PKCS1v15(), hash_alg)
+        if verify_xml_signature(cert, sig_alg, data, sig_bytes):
             return {"xml": xml, "relay_state": relay_state, "signed": True}
-        except Exception:
-            continue
     raise SamlError("signature", "the query string signature does not verify against the identity provider's certificate")
 
 

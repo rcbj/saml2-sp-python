@@ -293,7 +293,7 @@ def test_refuses_a_doctype():
 
 
 def test_decrypts_an_encrypted_assertion():
-    sp = ServiceProvider.create(config())
+    sp = ServiceProvider.create(config({"allowCbcEncryption": True}))
     for cipher in ("aes-256-gcm", "aes-128-cbc"):
         made = signed_assertion({"in_response_to": "_r"})
         who = post(sp, response_xml({"in_response_to": "_r", "sign": True, "assertion": encrypt_assertion(made["xml"], cipher)}), "_r")
@@ -302,6 +302,11 @@ def test_decrypts_an_encrypted_assertion():
     made = signed_assertion({"in_response_to": "_r"})
     who = post(sp, response_xml({"in_response_to": "_r", "assertion": encrypt_assertion(made["xml"], "aes-256-gcm", "oaep256")}), "_r")
     assert who.name_id == "alice-1234"
+    # AES-CBC is unauthenticated: refused unless allowCbcEncryption is on.
+    sp = ServiceProvider.create(config())
+    made = signed_assertion({"in_response_to": "_r"})
+    rejects(lambda: post(sp, response_xml({"in_response_to": "_r", "sign": True, "assertion": encrypt_assertion(made["xml"], "aes-128-cbc")}), "_r"),
+            "decryption", "refused unless allowCbcEncryption is on")
 
 
 def test_refuses_a_plaintext_assertion_when_encryption_is_required():

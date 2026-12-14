@@ -4,6 +4,11 @@
 
 Once a signature verifies, the element is read from the XML that was signed, never from a sibling
 that arrived beside it. A signature is accepted only as an enveloped signature of its own parent.
+
+SignatureMethod: rsa-sha256/384/512, ecdsa-sha256/384 (raw r || s; DER is also read), ml-dsa-44/65/87
+and slh-dsa-sha2-128s (pure, empty context), verified with the configured certificate's key (sigalgs).
+The HTTP-Redirect query signature (SigAlg) takes the same methods through the same verifier
+(QUERY_SIGNATURE_ALGORITHMS is SIGNATURE_ALGORITHMS).
 """
 
 from __future__ import annotations
@@ -12,11 +17,10 @@ import base64
 import hashlib
 import hmac
 
-from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric import padding
 from lxml import etree
 
 from saml2_sp.errors import SamlError
+from saml2_sp.sigalgs import XML_SIGNATURE_METHODS, verify_xml_signature, xml_signature_name
 from saml2_sp.xml import NS, attr, child, children, pem_body, q
 
 EXC_C14N = "http://www.w3.org/2001/10/xml-exc-c14n#"
@@ -25,11 +29,11 @@ C14N = "http://www.w3.org/TR/2001/REC-xml-c14n-20010315"
 C14N_COMMENTS = "http://www.w3.org/TR/2001/REC-xml-c14n-20010315#WithComments"
 ENVELOPED = "http://www.w3.org/2000/09/xmldsig#enveloped-signature"
 
-SIGNATURE_ALGORITHMS = {
-    "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256": "sha256",
-    "http://www.w3.org/2001/04/xmldsig-more#rsa-sha384": "sha384",
-    "http://www.w3.org/2001/04/xmldsig-more#rsa-sha512": "sha512",
-}
+# XML Signature methods: SignatureMethod URI -> short name (rsa-sha256, ecdsa-sha384, ml-dsa-65, ...).
+SIGNATURE_ALGORITHMS = {uri: xml_signature_name(uri) for uri in XML_SIGNATURE_METHODS}
+# The HTTP-Redirect binding's SigAlg values: exactly the XML Signature methods, verified by the same
+# sigalgs.verify_xml_signature (key type bound to the method, RSA 2048 bits or more).
+QUERY_SIGNATURE_ALGORITHMS = SIGNATURE_ALGORITHMS
 DIGEST_ALGORITHMS = {
     "http://www.w3.org/2001/04/xmlenc#sha256": "sha256",
     "http://www.w3.org/2001/04/xmldsig-more#sha384": "sha384",
@@ -41,7 +45,6 @@ RSA_SHA256 = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"
 SHA256 = "http://www.w3.org/2001/04/xmlenc#sha256"
 
 _HASH = {"sha256": hashlib.sha256, "sha384": hashlib.sha384, "sha512": hashlib.sha512}
-_CRYPTO_HASH = {"sha256": hashes.SHA256(), "sha384": hashes.SHA384(), "sha512": hashes.SHA512()}
 
 
 def is_signed(el: etree._Element) -> bool:
@@ -132,9 +135,8 @@ def verify_signed(el: etree._Element, certs: list, what: str) -> str | None:
     if c14n_alg not in CANONICALIZATIONS:
         raise SamlError("signature", f"{what}'s signature uses the canonicalization {c14n_alg or '(none)'}, which is refused")
     sig_alg = _algorithm(signed_info, "SignatureMethod")
-    hash_name = SIGNATURE_ALGORITHMS.get(sig_alg)
-    if not hash_name:
-        raise SamlError("signature", f"{what}'s signature uses {sig_alg or '(none)'}, which is refused (SHA-1 and non-RSA algorithms are not accepted)")
+    if sig_alg not in SIGNATURE_ALGORITHMS:
+        raise SamlError("signature", f"{what}'s signature uses {sig_alg or '(none)'}, which is refused (accepted: {', '.join(SIGNATURE_ALGORITHMS.values())}; SHA-1 is not)")
     refs = children(signed_info, NS["ds"], "Reference")
     if len(refs) != 1:
         raise SamlError("signature", f"{what}'s signature has {len(refs)} references; exactly one is accepted")
@@ -172,14 +174,7 @@ def verify_signed(el: etree._Element, certs: list, what: str) -> str | None:
         sig_bytes = base64.b64decode(re_compact(signature_value))
     except Exception as err:
         raise SamlError("signature", f"{what}'s signature does not verify against the identity provider's certificate: the signature value is not base64") from err
-    verified = False
-    for cert in certs:
-        try:
-            cert.public_key().verify(sig_bytes, signed_bytes, padding.PKCS1v15(), _CRYPTO_HASH[hash_name])
-            verified = True
-            break
-        except Exception:
-            continue
+    verified = any(verify_xml_signature(cert, sig_alg, signed_bytes, sig_bytes) for cert in certs)
     if not verified:
         raise SamlError("signature", f"{what}'s signature does not verify against the identity provider's certificate: the signature does not verify")
     copied = etree.fromstring(etree.tostring(el))
@@ -201,9 +196,10 @@ def sign_enveloped(xml: str, element_id: str, key, certificate) -> str:
     target = _element_by_id(root, element_id)
     if target is None:
         raise SamlError("signature", f"no element has ID {element_id}")
+    key = signing_key_of(key, certificate)
     reference = etree.tostring(target, method="c14n", exclusive=True, with_comments=False)
-    digest = base64.b64encode(hashlib.sha256(reference).digest()).decode("ascii")
-    signature = _signature_element(element_id, digest, certificate)
+    digest = base64.b64encode(_HASH[key.digest_name](reference).digest()).decode("ascii")
+    signature = _signature_element(element_id, digest, certificate, key)
     issuer = None
     for candidate in children(target, NS["saml"], "Issuer"):
         issuer = candidate
@@ -214,19 +210,39 @@ def sign_enveloped(xml: str, element_id: str, key, certificate) -> str:
         target.insert(0, signature)
     signed_info = children(signature, NS["ds"], "SignedInfo")[0]
     signed_bytes = etree.tostring(signed_info, method="c14n", exclusive=True, with_comments=False)
-    value = base64.b64encode(key.sign(signed_bytes, padding.PKCS1v15(), hashes.SHA256())).decode("ascii")
+    value = base64.b64encode(key.sign(signed_bytes)).decode("ascii")
     children(signature, NS["ds"], "SignatureValue")[0].text = value
     return etree.tostring(root, encoding="unicode")
 
 
-def _signature_element(element_id: str, digest: str, certificate) -> etree._Element:
+def signing_key_of(key, certificate=None):
+    """A spkeys.SigningKey, or an RSA private key (2048 bits or more) as rsa-sha256."""
+    from saml2_sp.spkeys import SigningKey, load_signing_key
+    from saml2_sp.x509util import private_key_pem
+
+    if isinstance(key, SigningKey):
+        return key
+    if certificate is None:
+        from saml2_sp.signer import load_signer
+
+        try:
+            signer = load_signer(key)
+        except ValueError as err:
+            raise SamlError("signature", str(err)) from err
+        if signer.kty != "RSA":
+            raise SamlError("signature", "a bare key must be RSA; pass a SigningKey for any other")
+        return SigningKey("rsa-sha256", signer.with_alg("RS256"), None)
+    return load_signing_key(private_key_pem(key), certificate)
+
+
+def _signature_element(element_id: str, digest: str, certificate, key) -> etree._Element:
     nsmap = {"ds": NS["ds"]}
     signature = etree.Element(q(NS["ds"], "Signature"), nsmap=nsmap)
     signed_info = etree.SubElement(signature, q(NS["ds"], "SignedInfo"))
     c14n = etree.SubElement(signed_info, q(NS["ds"], "CanonicalizationMethod"))
     c14n.set("Algorithm", EXC_C14N)
     method = etree.SubElement(signed_info, q(NS["ds"], "SignatureMethod"))
-    method.set("Algorithm", RSA_SHA256)
+    method.set("Algorithm", key.method)
     ref = etree.SubElement(signed_info, q(NS["ds"], "Reference"))
     ref.set("URI", f"#{element_id}")
     transforms = etree.SubElement(ref, q(NS["ds"], "Transforms"))
@@ -235,7 +251,7 @@ def _signature_element(element_id: str, digest: str, certificate) -> etree._Elem
     exc = etree.SubElement(transforms, q(NS["ds"], "Transform"))
     exc.set("Algorithm", EXC_C14N)
     digest_method = etree.SubElement(ref, q(NS["ds"], "DigestMethod"))
-    digest_method.set("Algorithm", SHA256)
+    digest_method.set("Algorithm", key.digest)
     digest_value = etree.SubElement(ref, q(NS["ds"], "DigestValue"))
     digest_value.text = digest
     etree.SubElement(signature, q(NS["ds"], "SignatureValue"))
