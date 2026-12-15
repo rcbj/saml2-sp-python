@@ -243,9 +243,9 @@ def _post_acs(port: int, name: str, aset: str | None = None, pending: str | None
     headers = {"content-type": "application/x-www-form-urlencoded"}
     jar = []
     if aset:
-        jar.append(f"aset={aset}")
+        jar.append(f"saml2_sp_python_aset={aset}")
     if pending:
-        jar.append(f"saml_pending={pending}")
+        jar.append(f"saml2_sp_python_pending={pending}")
     if jar:
         headers["cookie"] = "; ".join(jar)
     conn.request("POST", "/saml/acs", body=body, headers=headers)
@@ -255,8 +255,8 @@ def _post_acs(port: int, name: str, aset: str | None = None, pending: str | None
     kept = None
     for raw in response.headers.get_all("set-cookie") or []:
         pair = raw.split(";", 1)[0]
-        if pair.startswith("aset=") and pair != "aset=":
-            kept = pair[len("aset="):]
+        if pair.startswith("saml2_sp_python_aset=") and pair != "saml2_sp_python_aset=":
+            kept = pair[len("saml2_sp_python_aset="):]
     return response.status, kept
 
 
@@ -268,7 +268,7 @@ def _sign_in(port: int, name: str, aset: str | None = None) -> str:
 
 def _live(port: int, aset: str | None) -> dict:
     conn = HTTPConnection("127.0.0.1", port, timeout=10)
-    conn.request("GET", "/live-status", headers={"cookie": f"aset={aset}"} if aset else {})
+    conn.request("GET", "/live-status", headers={"cookie": f"saml2_sp_python_aset={aset}"} if aset else {})
     body = json.loads(conn.getresponse().read())
     conn.close()
     return body
@@ -287,7 +287,7 @@ def test_concurrency_several_people_use_the_demo_at_once_and_see_only_their_own_
     anonymous = _live(port, None)
     assert anonymous["signedIn"] is False and anonymous["subject"] is None
     conn = HTTPConnection("127.0.0.1", port, timeout=10)
-    conn.request("POST", "/logout", headers={"cookie": f"aset={sets[0]}"})
+    conn.request("POST", "/logout", headers={"cookie": f"saml2_sp_python_aset={sets[0]}"})
     conn.getresponse().read()
     conn.close()
     assert _live(port, sets[0])["signedIn"] is False

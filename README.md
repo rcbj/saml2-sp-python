@@ -71,7 +71,7 @@ Every key, certificate and secret the demo and its install script use, with who 
 | Shared Signals client certificate | EC P-256 key and a certificate from the realm's TLS client Issuing CA, named `urn:sts:application:<entityID>` | iya-sts: `/admin-api/applications/issue-tls-client-certificate` (`keyAlg` `ec-p256`). The key comes back once, encrypted, and the script opens it with `openssl pkey -passin env:` | `ssf.clientKey` → `demo/generated/ssf-client.key` (0600, never printed), `ssf.clientCertificate` → `demo/generated/ssf-client.crt` | Mutual TLS for the receiver's calls to `/ssf/*` | iya-sts issued it and lists it on the application. Nothing is added to the process-wide client-certificate truststore | Kept while the application's page lists it valid. Otherwise the next run issues a new one |
 | Fallback for Shared Signals | The SP key pair | — | — | Without `ssf.clientCertificate` and `ssf.clientKey`, the demo presents the SP key pair | The install script removes an anchor and stored copy an earlier run added | — |
 | Test user's password | Password | `$SAML_DEMO_USER_PASSWORD`, or iya-sts generates one when the user is created | Generated: beside the key pair, `demo/generated/<user>.password` (created 0600). Only the path is printed | Signing in to the demo as `saml-demo-user` | iya-sts holds the user | Set `SAML_DEMO_USER_PASSWORD` and run the script again |
-| Demo session key | Random bytes, or `$SESSION_SECRET` | The demo, at start | In memory | HMAC on the demo's `aset` cookie | iya-sts never sees it | A restart makes a new one, unless `SESSION_SECRET` is set |
+| Demo session key | Random bytes, or `$SESSION_SECRET` | The demo, at start | In memory | HMAC on the demo's `saml2_sp_python_aset` cookie | iya-sts never sees it | A restart makes a new one, unless `SESSION_SECRET` is set |
 
 ### The embedded PEP's credentials
 
@@ -105,7 +105,7 @@ The PEP's credential is the same in both: a certified key and a DPoP-bound token
 - **One `ServiceProvider` is shared by every request thread.** `login`, `acs`, `decide` and `decide_session` may be called from any number of threads at once. An assertion is accepted once even when several threads present it together (`MemoryReplayCache` checks and records in one step).
 - **One `SignalsReceiver` is shared too.** `track` and `untrack` may be called from request threads while the poll thread ends sessions. The index change and the queued Add or Remove Subject are one step under one lock, so the last call queued for a person always matches whether they are still signed in.
 - **A replacement replay cache or session index must be thread-safe.** It is called from request threads and the poll thread at once, and must make each method atomic, as the memory ones do.
-- **The demo** keeps each browser's accounts under its own `aset` cookie, changes them under one lock, and never writes to a browser's event stream from the poll thread: each stream has a bounded queue and its own request thread, with a write timeout. Two sign-ins that finish at once in one browser cannot both be kept, because the browser keeps one cookie: the first is kept, and the other is refused and never stored.
+- **The demo** keeps each browser's accounts under its own `saml2_sp_python_aset` cookie, changes them under one lock, and never writes to a browser's event stream from the poll thread: each stream has a bounded queue and its own request thread, with a write timeout. Two sign-ins that finish at once in one browser cannot both be kept, because the browser keeps one cookie: the first is kept, and the other is refused and never stored.
 
 ## Tests
 
@@ -129,12 +129,15 @@ The tests sign, encrypt, and decrypt with `cryptography` and exclusive canonical
 - `demo/` the stdlib `http.server` application
 - `docs/remote-pep.md` how to embed the PEP
 - `scripts/configure_iya_sts.py` registers that demo with iya-sts and writes the listener CA trust chain to the file `idpCa` names. `--pep` adds the PEP. A password iya-sts generates for the test user is never printed: it goes to `demo/generated/<user>.password`, mode 0600, and only the path is printed
+- `scripts/admin_transactions.py` gives each call to an operation iya-sts marks a fresh `Iya-Transaction-ID` (below)
 - `scripts/trust_chain.py` holds `save_trust_chain()` and refreshes that file
 - `scripts/live_iya_sts.py` signs the demo in to iya-sts and checks `GET /live-status`. `--pep` checks both protected pages and a policy change
 - `scripts/live_authzen.py` and `scripts/authzen_phase.py` compare central and local against the case table
 - `scripts/live_ui.py` and `scripts/ui_browser.py` sign in through a headless browser
 - `.github/workflows/nightly.yml` runs the unit suite and the live script once every 24 hours
 - `Dockerfile` and `docker-compose.yml` run the demo (`network_mode: host`, `PORT` defaults to 3000)
+
+**Product mode and transaction identifiers.** iya-sts marks some management operations (`roles/add-member` and `users/set-password` among the ones the install script calls). Where the realm's `transactions.enforce` is `on`, as it is in product mode, it refuses a marked call without an `Iya-Transaction-ID` header (400 `transaction_required`). The install script reads the operation index at `GET /admin-api` once and, before each marked call, creates a fresh identifier (`POST /admin-api/transactions`) with the same token that makes the call (`scripts/admin_transactions.py`). It never prints the identifier. An older iya-sts that will not create one for a client-credentials token (403 `transaction_forbidden`) gets the call without the header, which runs where `transactions.enforce` is `warn` or `off`. If the call is then refused, the script stops and says what to do: run an iya-sts that includes rcbj/iya-sts#2761, or set the realm's `transactions.enforce` to `warn`.
 
 ## The iya-sts trust chain (`idpCa`)
 
