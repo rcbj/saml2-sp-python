@@ -3,8 +3,8 @@
 # SPDX-License-Identifier: MIT
 """The demo: a server-rendered application that signs people in with SAML 2.0.
 
-Several people can be signed in to one browser. The `aset` cookie names an account set. Which
-person a tab shows is `/u/<account>/`. `saml_pending` carries the outstanding AuthnRequest ids
+Several people can be signed in to one browser. The `saml2_sp_python_aset` cookie names an account set. Which
+person a tab shows is `/u/<account>/`. `saml2_sp_python_pending` carries the outstanding AuthnRequest ids
 across the cross-site POST of the HTTP-POST binding.
 
 GET  /healthz returns 200 and the body ok, before the identity provider is reachable.
@@ -38,6 +38,10 @@ from saml2_sp import EVENT, SamlError, ServiceProvider, SignalsReceiver  # noqa:
 HERE = Path(__file__).resolve().parent
 PORT = int(os.environ.get("PORT") or 3000)
 SECRET = os.environ["SESSION_SECRET"].encode() if os.environ.get("SESSION_SECRET") else secrets.token_bytes(32)
+# Browsers do not separate cookies by port, so two demos on one host must not share a cookie
+# name: each of this demo's is named after the repository.
+SESSION_COOKIE = "saml2_sp_python_aset"
+PENDING_COOKIE = "saml2_sp_python_pending"
 SESSION_MS = 8 * 3600_000
 MAX_SESSIONS = 10_000
 MAX_BODY = 512 * 1024
@@ -398,7 +402,7 @@ def accounts_of_set(set_id: str | None) -> list[dict]:
 
 
 def account_of(header: str | None, account: str):
-    return next((item for item in accounts_of_set(cookies_of(header).get("aset")) if item["session"]["account"] == account), None)
+    return next((item for item in accounts_of_set(cookies_of(header).get(SESSION_COOKIE)) if item["session"]["account"] == account), None)
 
 
 def same_person(a, b) -> bool:
@@ -959,7 +963,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, json.dumps({"signedIn": True, "events": events, "lastId": last, "streamStatus": stream_status}), {"content-type": "application/json", "cache-control": "no-store"})
             return
         if path == "/" and method == "GET":
-            first = accounts_of_set(cookies_of(self.headers.get("cookie")).get("aset"))
+            first = accounts_of_set(cookies_of(self.headers.get("cookie")).get(SESSION_COOKIE))
             if first:
                 gone = "?gone=1" if query.get("gone") else ""
                 self._redirect(f"/u/{first[0]['session']['account']}/{gone}", {"status": 303})
@@ -981,7 +985,7 @@ class Handler(BaseHTTPRequestHandler):
             headers = {}
             if session:
                 headers["content-security-policy"] = SIGNED_IN_CSP
-            self._send(200, home(session, sp, gone if gone and not session else problem, tab, notice, accounts_of_set(cookies_of(self.headers.get("cookie")).get("aset")), gone), headers)
+            self._send(200, home(session, sp, gone if gone and not session else problem, tab, notice, accounts_of_set(cookies_of(self.headers.get("cookie")).get(SESSION_COOKIE)), gone), headers)
             return
         if path == "/saml/metadata" and method == "GET":
             try:
@@ -1012,12 +1016,12 @@ class Handler(BaseHTTPRequestHandler):
             self._redirect("/", {"status": 303})
             return
         if path == "/logout" and method == "POST":
-            for item in accounts_of_set(cookies_of(self.headers.get("cookie")).get("aset")):
+            for item in accounts_of_set(cookies_of(self.headers.get("cookie")).get(SESSION_COOKIE)):
                 end_session(item["sid"])
                 if receiver is not None:
                     receiver.untrack(item["sid"])
                 tell(item["sid"], "signed-out", {})
-            self._redirect("/", {"status": 303, "set-cookie": cookie("aset", "", max_age=0)})
+            self._redirect("/", {"status": 303, "set-cookie": cookie(SESSION_COOKIE, "", max_age=0)})
             return
         if path == "/attribute-protected":
             # Always read, as in Rust: the page shows one attribute-gated
@@ -1038,9 +1042,9 @@ class Handler(BaseHTTPRequestHandler):
         self._send(404, page("Not found", "<h1>Not found</h1>"))
 
     def _live_status(self) -> None:
-        # Only this browser's own account set (its aset cookie): another
+        # Only this browser's own account set (its saml2_sp_python_aset cookie): another
         # person's sign-in is never shown here.
-        mine = accounts_of_set(cookies_of(self.headers.get("cookie")).get("aset"))
+        mine = accounts_of_set(cookies_of(self.headers.get("cookie")).get(SESSION_COOKIE))
         subject = None
         if mine:
             subject = display_name(mine[0]["session"]["login"]) or None
@@ -1055,7 +1059,7 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, json.dumps(body), {"content-type": "application/json"})
 
     def _signed_in_account(self):
-        found = accounts_of_set(cookies_of(self.headers.get("cookie")).get("aset"))
+        found = accounts_of_set(cookies_of(self.headers.get("cookie")).get(SESSION_COOKIE))
         return found[0] if found else None
 
     def _protected(self, action: str, resource_type: str, resource_id: str) -> None:
@@ -1157,12 +1161,12 @@ class Handler(BaseHTTPRequestHandler):
             subject_hint_format=again["session"]["login"].name_id_format if again and again["session"]["login"].name_id_format else None,
         )
         jar = cookies_of(self.headers.get("cookie"))
-        before = (unseal(jar.get("saml_pending")) or {}).get("ids") or []
-        set_now = jar.get("aset")
+        before = (unseal(jar.get(PENDING_COOKIE)) or {}).get("ids") or []
+        set_now = jar.get(SESSION_COOKIE)
         pending_body = {"ids": [request.id, *before][:3]}
         if set_now and set_now in account_sets:
             pending_body["set"] = set_now
-        pending = cookie("saml_pending", sealed(pending_body), path=urllib.parse.urlsplit(sp.config.acs_url).path or "/", max_age=600, same_site="None")
+        pending = cookie(PENDING_COOKIE, sealed(pending_body), path=urllib.parse.urlsplit(sp.config.acs_url).path or "/", max_age=600, same_site="None")
         if request.binding == "redirect":
             self._redirect(request.url, {"status": 302, "set-cookie": pending, "referrer-policy": "no-referrer"})
             return
@@ -1175,15 +1179,15 @@ class Handler(BaseHTTPRequestHandler):
     def _acs(self) -> None:
         sp = service_provider()
         body = self._body() if self.command == "POST" else None
-        pending = unseal(cookies_of(self.headers.get("cookie")).get("saml_pending")) or {}
-        clear = cookie("saml_pending", "", path=urllib.parse.urlsplit(sp.config.acs_url).path or "/", max_age=0, same_site="None")
+        pending = unseal(cookies_of(self.headers.get("cookie")).get(PENDING_COOKIE)) or {}
+        clear = cookie(PENDING_COOKIE, "", path=urllib.parse.urlsplit(sp.config.acs_url).path or "/", max_age=0, same_site="None")
         try:
             login = sp.acs(self.command, self.path, body, request_id=pending.get("ids"))
             now = time.time() * 1000
             sid = base64.urlsafe_b64encode(secrets.token_bytes(32)).rstrip(b"=").decode()
             cap = login.session_not_on_or_after.timestamp() * 1000 if login.session_not_on_or_after else float("inf")
             until = min(now + SESSION_MS, cap)
-            old_set = pending.get("set") or cookies_of(self.headers.get("cookie")).get("aset")
+            old_set = pending.get("set") or cookies_of(self.headers.get("cookie")).get(SESSION_COOKIE)
             claim = tuple(pending.get("ids") or ())
             # The account set is read, changed and written back as one step.
             with _state_lock:
@@ -1231,7 +1235,7 @@ class Handler(BaseHTTPRequestHandler):
                 from datetime import datetime, timezone
                 receiver.track(sid, login, datetime.fromtimestamp(until / 1000, timezone.utc))
             print(f"signed in {login.name_id} by {login.binding} (assertion {login.assertion_id}); {len(order)} account(s) in this browser")
-            self._redirect(f"/u/{account}/", {"status": 303, "set-cookie": [clear, cookie("aset", set_id, max_age=max(0, int((longest - now) / 1000)))]})
+            self._redirect(f"/u/{account}/", {"status": 303, "set-cookie": [clear, cookie(SESSION_COOKIE, set_id, max_age=max(0, int((longest - now) / 1000)))]})
         except Exception as err:
             what = f"{err.code}: {err}" if isinstance(err, SamlError) else str(err)
             print(f"sign-in refused: {what}")

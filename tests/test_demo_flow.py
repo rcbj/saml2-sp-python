@@ -562,8 +562,8 @@ def test_demo_flow_matches_the_policy(tmp_path):
             receiver.track(sid, demo.sessions[sid]["login"])
         server = _serve(demo.Handler)
         port = server.server_address[1]
-        allowed = "aset=set-allowed"
-        denied = "aset=set-denied"
+        allowed = "saml2_sp_python_aset=set-allowed"
+        denied = "saml2_sp_python_aset=set-denied"
         allowed_home = f"/u/{allowed_account}/"
         denied_home = f"/u/{denied_account}/"
         for path in ("/attribute-protected", "/orders/42"):
