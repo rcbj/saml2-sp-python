@@ -7,6 +7,16 @@ from __future__ import annotations
 import threading
 from datetime import datetime, timezone
 
+from saml2_sp.token_cache import slot_key
+
+
+def replay_key(issuer: str, assertion_id: str) -> str:
+    """What a replay cache records for an assertion: base64url(SHA-256(issuer, space, ID)).
+
+    Stable across processes, so a shared replay cache still sees a second presentation.
+    """
+    return slot_key(None, f"{issuer} {assertion_id}")
+
 
 def _ms(when: datetime) -> int:
     if when.tzinfo is None:
@@ -15,7 +25,10 @@ def _ms(when: datetime) -> int:
 
 
 class MemoryReplayCache:
-    """One process's memory, at most `max` live entries. A full cache refuses rather than forgetting."""
+    """One process's memory, at most `max` live entries. A full cache refuses rather than forgetting.
+
+    The service provider hands it replay_key(issuer, assertion ID), never the raw ID.
+    """
 
     def __init__(self, max_entries: int = 10_000) -> None:
         self._entries: dict[str, int] = {}
@@ -36,3 +49,9 @@ class MemoryReplayCache:
                     raise RuntimeError(f"the replay cache holds {self._max} live assertions and cannot record another")
             self._entries[assertion_id] = _ms(expires_at)
             return False
+
+    def __repr__(self) -> str:
+        with self._lock:
+            return f"MemoryReplayCache({len(self._entries)} entries)"
+
+    __str__ = __repr__

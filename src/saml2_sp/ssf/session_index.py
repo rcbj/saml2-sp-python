@@ -4,8 +4,11 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 from datetime import datetime, timezone
+
+from saml2_sp.token_cache import MemoryRecordStore, RandomCacheKeyProvider, SealedCache
 
 DEFAULT_SUBJECT_ATTRIBUTE = "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier"
 MAIL_ATTRIBUTES = [
@@ -17,78 +20,135 @@ MAIL_ATTRIBUTES = [
 EMAIL_NAMEID = "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress"
 
 
+NAMESPACE = "saml2-sp/sessions"
+_log = logging.getLogger("saml2_sp")
+
+
 def _ms(when: datetime) -> int:
     if when.tzinfo is None:
         when = when.replace(tzinfo=timezone.utc)
     return int(when.timestamp() * 1000)
 
 
+def _names(entry: dict) -> list[tuple[str, str]]:
+    return [("sub", entry.get("person")), ("email", entry.get("email")), ("sid", entry.get("idp_session"))]
+
+
 class MemorySessionIndex:
-    def __init__(self, max_entries: int = 100_000) -> None:
-        self._sessions: dict[str, dict] = {}
+    """The application's sessions by person, email and identity-provider session.
+
+    Each session is a sealed entry (AES-256-GCM) under an HMAC of its local id, in a store of
+    records, with secondary indexes by HMAC of the person, the email and the IdP session (see
+    token_cache.py and docs/session-state.md). By default the store is this process's memory and
+    the key is random, made when the index is built.
+
+    store: a record store (get/set/delete, optionally compare_and_set) that several processes
+    share, so a Shared Signals event received by one removes the session for all; give it a
+    cache_key_provider, or its entries stay unencrypted (one warning).
+    idle_timeout_ms (default 24 h) and absolute_lifetime_ms (default 30 days) are checked at
+    every read, beside the session's own expires_at; 0 turns one off. contains() is a use.
+    max_entries bounds the built-in store at the insert: expired sessions go first, then the oldest.
+
+    Thread-safe: every write is a compare-and-set.
+    """
+
+    def __init__(self, max_entries: int = 100_000, store=None, cache_key_provider=None, idle_timeout_ms=None,
+                 absolute_lifetime_ms=None, namespace: str = NAMESPACE, clock=None) -> None:
+        if store is None:
+            store = MemoryRecordStore()
+        if cache_key_provider is None and isinstance(store, MemoryRecordStore):
+            cache_key_provider = RandomCacheKeyProvider()
+        elif cache_key_provider is None:
+            _log.warning("saml2_sp: the session index store you supplied keeps sessions unencrypted; "
+                         "pass cache_key_provider= to seal them")
+        self._cache = SealedCache(store, key_provider=cache_key_provider, namespace=namespace,
+                                  idle_timeout_ms=idle_timeout_ms, absolute_lifetime_ms=absolute_lifetime_ms,
+                                  index=_names, clock=clock)
         self._max = max_entries
-        self._lock = threading.Lock()
+        self._bound = threading.Lock()
+
+    def __repr__(self) -> str:
+        return f"MemorySessionIndex({self._cache!r})"
+
+    __str__ = __repr__
+
+    @property
+    def cache(self) -> SealedCache:
+        return self._cache
 
     def add(self, session: dict) -> None:
-        with self._lock:
-            if len(self._sessions) >= self._max and session["local_id"] not in self._sessions:
-                now = int(datetime.now(timezone.utc).timestamp() * 1000)
-                expired = [key for key, value in self._sessions.items() if value.get("expires_at") is not None and _ms(value["expires_at"]) <= now]
-                for key in expired:
-                    del self._sessions[key]
-                while len(self._sessions) >= self._max:
-                    del self._sessions[next(iter(self._sessions))]
-            stored = dict(session)
-            if stored.get("email"):
-                stored["email"] = stored["email"].lower()
-            self._sessions[session["local_id"]] = stored
+        stored = {key: value for key, value in session.items() if key != "expires_at"}
+        if stored.get("email"):
+            stored["email"] = stored["email"].lower()
+        expires = session.get("expires_at")
+        expires_at = None if expires is None else (_ms(expires) / 1000 if isinstance(expires, datetime) else float(expires) / 1000)
+        if expires_at is not None:
+            stored["expires_at_ms"] = int(expires_at * 1000)
+        with self._bound:
+            self._make_room(session["local_id"])
+            self._cache.set(session["local_id"], stored, expires_at=expires_at)
+
+    def _make_room(self, local_id: str) -> None:
+        store = self._cache.store
+        if not isinstance(store, MemoryRecordStore) or len(self._cache) < self._max:
+            return
+        if self._cache.get(local_id) is not None:
+            return
+        entries = [slot for slot in store.slots() if not slot.startswith("i.")]
+        for slot in entries:
+            self._cache._checked(slot, touch=False)
+        while len(self._cache) >= self._max:
+            oldest = None
+            for slot in store.slots():
+                if slot.startswith("i."):
+                    continue
+                body, _version = self._cache._read_slot(slot)
+                if body is not None and (oldest is None or body["created_at"] < oldest[0]):
+                    oldest = (body["created_at"], slot)
+            if oldest is None:
+                break
+            self._cache.delete_slot(oldest[1])
 
     def remove(self, local_id: str) -> None:
-        with self._lock:
-            self._sessions.pop(local_id, None)
+        self._cache.delete(local_id)
 
     def take(self, local_id: str):
         """Remove ``local_id`` and return it, even when it has already expired."""
-        with self._lock:
-            return self._sessions.pop(local_id, None)
+        slot = self._cache.slot(local_id)
+        while True:
+            body, version = self._cache._read_slot(slot)
+            if body is None:
+                return None
+            if self._cache._cas(slot, version, None):
+                self._cache._unlist(slot, body.get("entry"))
+                return _session(body.get("entry") or {})
 
     def contains(self, local_id: str | None) -> bool:
-        """Whether ``local_id`` is tracked and has not expired. Does not remove it."""
+        """Whether ``local_id`` is tracked and has not expired. Does not remove a live one."""
         if local_id is None:
             return False
-        with self._lock:
-            found = self._sessions.get(local_id)
-            if found is None:
-                return False
-            expires = found.get("expires_at")
-            if expires is None:
-                return True
-            return _ms(expires) > int(datetime.now(timezone.utc).timestamp() * 1000)
+        return self._cache.get(local_id) is not None
 
-    def _find(self, match) -> list[str]:
-        now = int(datetime.now(timezone.utc).timestamp() * 1000)
-        out = []
-        for key, value in list(self._sessions.items()):
-            expires = value.get("expires_at")
-            if expires is not None and _ms(expires) <= now:
-                del self._sessions[key]
-                continue
-            if match(value):
-                out.append(key)
-        return out
+    def _find(self, kind: str, value) -> list[str]:
+        if not value:
+            return []
+        return [str(entry["local_id"]) for entry in self._cache.entries_by(kind, value) if entry.get("local_id")]
 
     def by_person(self, person: str) -> list[str]:
-        with self._lock:
-            return self._find(lambda session: session.get("person") == person)
+        return self._find("sub", person)
 
     def by_email(self, email: str) -> list[str]:
-        wanted = email.lower()
-        with self._lock:
-            return self._find(lambda session: session.get("email") == wanted)
+        return self._find("email", email.lower() if isinstance(email, str) else email)
 
     def by_idp_session(self, idp_session: str) -> list[str]:
-        with self._lock:
-            return self._find(lambda session: session.get("idp_session") == idp_session)
+        return self._find("sid", idp_session)
+
+
+def _session(entry: dict) -> dict:
+    out = {key: value for key, value in entry.items() if key != "expires_at_ms"}
+    ms = entry.get("expires_at_ms")
+    out["expires_at"] = None if ms is None else datetime.fromtimestamp(ms / 1000, timezone.utc)
+    return out
 
 
 def tracked_from(local_id: str, login, subject_attribute: str | None = None, expires_at: datetime | None = None) -> dict:

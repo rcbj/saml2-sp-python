@@ -5,15 +5,30 @@
 from saml2_sp.bindings import post_form_html
 from saml2_sp.config import read_config_file, resolve_config
 from saml2_sp.errors import SamlError, SamlStatus
-from saml2_sp.replay import MemoryReplayCache
+from saml2_sp.replay import MemoryReplayCache, replay_key
 from saml2_sp.service_provider import ServiceProvider
 from saml2_sp.ssf.events import CAEP_EVENTS, DEFAULT_ENDING_EVENTS, DEFAULT_EVENTS_REQUESTED, EVENT, RISC_EVENTS, subject_of
 from saml2_sp.ssf.receiver import SignalEvent, SignalsReceiver
 from saml2_sp.ssf.session_index import DEFAULT_SUBJECT_ATTRIBUTE, MemorySessionIndex, tracked_from
+from saml2_sp.token_cache import (
+    CacheKeyProvider,
+    CallbackCacheKeyProvider,
+    MemoryRecordStore,
+    RandomCacheKeyProvider,
+    StaticCacheKeyProvider,
+    harden_process,
+)
 from saml2_sp.x509util import create_self_signed_key_pair
 
 __all__ = [
     "CAEP_EVENTS",
+    "CacheKeyProvider",
+    "CallbackCacheKeyProvider",
+    "MemoryRecordStore",
+    "RandomCacheKeyProvider",
+    "StaticCacheKeyProvider",
+    "harden_process",
+    "replay_key",
     "DEFAULT_ENDING_EVENTS",
     "DEFAULT_EVENTS_REQUESTED",
     "DEFAULT_SUBJECT_ATTRIBUTE",

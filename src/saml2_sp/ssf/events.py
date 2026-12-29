@@ -41,11 +41,17 @@ RISC_EVENTS = tuple(value for value in EVENT.values() if value.startswith(RISC))
 DEFAULT_EVENTS_REQUESTED = (
     EVENT["session_revoked"], EVENT["credential_change"], EVENT["assurance_level_change"], EVENT["token_claims_change"],
     EVENT["account_disabled"], EVENT["account_enabled"], EVENT["account_purged"], EVENT["credential_compromise"],
-    EVENT["sessions_revoked"], EVENT["account_credential_change_required"],
+    EVENT["sessions_revoked"], EVENT["account_credential_change_required"], EVENT["identifier_changed"],
 )
 
+# The events that end the person's sessions: the receiver calls on_end_sessions and removes them
+# from the session index, through its store, so every process sharing it sees the removal.
+# identifier-changed ends them because they are indexed under the identifier that changed.
+# credential-change and token-claims-change do not: the service provider caches no token or claim
+# a new sign-in would replace, and the person stays signed in.
 DEFAULT_ENDING_EVENTS = (
     EVENT["session_revoked"], EVENT["account_disabled"], EVENT["account_purged"], EVENT["credential_compromise"], EVENT["sessions_revoked"],
+    EVENT["identifier_changed"],
 )
 
 

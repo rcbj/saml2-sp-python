@@ -14,6 +14,10 @@ Signature algorithms: README, [Signature algorithms](docs/algorithms.md#signatur
 
 Signing and encryption: the same section's "Signed by the library" tables (`spkeys.py`: `XML_SIGNING_METHODS`, the method from the key or `signatureAlgorithm`, rsa/ecdsa/ml-dsa/slh-dsa with iya-sts's digest pairing; `bindings.redirect_query`, `signature.sign_enveloped`, `artifact.resolve_artifact`; `signer.py` loads the keys) and the README's [Encryption algorithms](docs/algorithms.md#encryption-algorithms) section (`encryption.py`: RSA-OAEP with the digest and MGF1 read independently, ECDH-ES with ConcatKDF and kw-aes, ML-KEM with HKDF (`pqkem.py` for ML-KEM-512), AES-GCM, AES-CBC only with `allowCbcEncryption`, one `DECRYPT_FAILED` error; `encryptionKey`/`encryptionCertificate`; `metadata.encryption_methods` lists exactly what is accepted, and an EC encryption certificate is not published until rcbj/iya-sts#2710) are read from the code. Change them with it. `tests/test_outbound.py` signs with every method, decrypts the iya-sts vectors in `tests/fixtures/outbound/xmlenc`, and writes harness input with `OUTBOUND_ARTIFACTS=<dir>`.
 
+## Session state
+
+`docs/session-state.md` is the page; keep it in step with the code. `ssf/session_index.py`'s `MemorySessionIndex` is a `token_cache.SealedCache` (AES-256-GCM envelopes, AAD `iya-token-cache/v1` + namespace + slot + kid, HMAC slot keys, `sub`/`email`/`sid` indexes in the same store, idle and absolute lifetimes and the session's `expires_at` checked at read, compare-and-set writes) over a `MemoryRecordStore` with a `RandomCacheKeyProvider` by default; `store=` and `cache_key_provider=` share it between processes. `response.py` hands the replay cache `replay.replay_key(issuer, id)`, never the ID. `DEFAULT_ENDING_EVENTS` includes `identifier-changed`; `credential-change` does not end a session (the live script requires that). `harden_process()` is opt-in, never called by the library.
+
 ## Tests
 
 ```bash
