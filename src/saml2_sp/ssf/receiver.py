@@ -8,6 +8,7 @@ import json
 import re
 import threading
 import time
+from collections import OrderedDict, deque
 
 from saml2_sp.backchannel import send
 from saml2_sp.errors import SamlError
@@ -24,7 +25,6 @@ MAX_SUBJECT_CALLS = 1000
 # from the SET's first failure, until the whole SET is handled. Past it the SET is refused and
 # the removal is retried locally. SignalsReceiver(session_removal_retry_sec=...) changes it.
 SESSION_REMOVAL_RETRY_SEC = 15 * 60
-_REMOVALS_REMEMBERED = 1000
 
 
 class _ForgetPending(Exception):
@@ -34,9 +34,19 @@ class _ForgetPending(Exception):
 
 # The removals that kept failing past the bound: their SET is refused, and each is kept on a
 # bounded list in this process and tried again at the start of every poll until it succeeds or
-# its deadline (the absolute lifetime of what it removes) passes.
+# its deadline (the absolute lifetime of what it removes) passes. A poll spends at most
+# LOCAL_RETRIES_PER_POLL entries or LOCAL_RETRIES_PER_POLL_SEC seconds on it, and an entry that
+# fails again goes to the back, so every entry gets its turn. Each entry carries the SET's iat
+# (or the time it arrived) and removes only what was created at or before it, plus
+# RETRY_CLOCK_TOLERANCE_SEC.
 LOCAL_RETRIES_MAX = 10_000
+LOCAL_RETRIES_PER_POLL = 100
+LOCAL_RETRIES_PER_POLL_SEC = 2.0
 LOCAL_RETRY_DEFAULT_SEC = 30 * 24 * 3600
+# The transmitter's clock and this one can differ: a retried removal also ends what was created
+# up to this long after the SET's iat. Signing a re-sign-in within it out once more is the safer
+# error. SignalsReceiver(retry_clock_tolerance_sec=...) changes it.
+RETRY_CLOCK_TOLERANCE_SEC = 60.0
 
 
 class _RemovalRefused(Exception):
@@ -45,44 +55,95 @@ class _RemovalRefused(Exception):
 
 
 class _LocalRetries:
-    """A bounded list of (event type, subject, removal, deadline), oldest first."""
+    """A bounded list of (event type, removal, deadline), in the order they get their turn."""
 
-    def __init__(self, log, limit=LOCAL_RETRIES_MAX):
-        self._items = []
+    def __init__(self, log, limit=LOCAL_RETRIES_MAX, per_poll=LOCAL_RETRIES_PER_POLL,
+                 per_poll_sec=LOCAL_RETRIES_PER_POLL_SEC):
+        self._items = deque()
         self._log = log
         self._limit = limit
+        self._per_poll = per_poll
+        self._per_poll_sec = per_poll_sec
         self._lock = threading.Lock()
 
     def __len__(self):
         with self._lock:
             return len(self._items)
 
-    def add(self, event_type, subject, remove, until):
+    def add(self, event_type, remove, until):
         with self._lock:
-            if len(self._items) >= self._limit:
-                dropped = self._items.pop(0)
-                self._log.error(f"ssf: the local retry list holds {self._limit} removals; dropped the oldest, for {dropped[0]}")
-            self._items.append((event_type, subject, remove, until))
+            self._items.append((event_type, remove, until))
+            self._trim()
+
+    def _trim(self):
+        while len(self._items) > self._limit:
+            dropped = self._items.popleft()
+            self._log.error(f"ssf: the local retry list holds {self._limit} removals; dropped the oldest, for {dropped[0]}")
 
     def run(self, now):
-        """Tries each one once; keeps those that fail again until their deadline."""
+        """Gives up to per_poll entries, for up to per_poll_sec, one try each."""
+        started = time.monotonic()
         with self._lock:
-            items, self._items = self._items, []
-        kept = []
-        for item in items:
-            event_type, _subject, remove, until = item
+            turns = min(len(self._items), self._per_poll)
+        for _ in range(turns):
+            if time.monotonic() - started >= self._per_poll_sec:
+                return
+            with self._lock:
+                if not self._items:
+                    return
+                item = self._items.popleft()
+            event_type, remove, until = item
             try:
                 remove()
             except Exception as err:
                 if now < until:
-                    kept.append(item)
+                    with self._lock:
+                        self._items.append(item)
+                        self._trim()
                 else:
                     self._log.error(f"ssf: a local retry of a removal for {event_type} reached its deadline and was dropped ({type(err).__name__})")
-        with self._lock:
-            self._items = kept + self._items
-            while len(self._items) > self._limit:
-                dropped = self._items.pop(0)
-                self._log.error(f"ssf: the local retry list holds {self._limit} removals; dropped the oldest, for {dropped[0]}")
+
+
+class _FailureWindows:
+    """jti -> when removing what its SET ends first failed, kept until the whole SET is handled.
+    At most LOCAL_RETRIES_MAX, the oldest evicted first; a jti evicted from it that fails again
+    is treated as past the bound. The poll thread only."""
+
+    def __init__(self, limit=LOCAL_RETRIES_MAX):
+        self._first = OrderedDict()
+        self._evicted = OrderedDict()
+        self._limit = limit
+
+    def first(self, jti, now):
+        if jti is None:
+            return float("-inf")
+        if jti in self._first:
+            return self._first[jti]
+        if jti in self._evicted:
+            return float("-inf")
+        while len(self._first) >= self._limit:
+            old, _when = self._first.popitem(last=False)
+            self._evicted[old] = True
+            while len(self._evicted) > self._limit:
+                self._evicted.popitem(last=False)
+        self._first[jti] = now
+        return now
+
+    def done(self, jti):
+        self._first.pop(jti, None)
+        self._evicted.pop(jti, None)
+
+
+def _failed_for(now, first):
+    return "longer than this process remembers" if first == float("-inf") else f"{int(now - first)} s"
+
+
+def _set_time(payload, arrived):
+    """The SET's iat when it carries a number, else the time it arrived."""
+    iat = payload.get("iat") if isinstance(payload, dict) else None
+    if isinstance(iat, (int, float)) and not isinstance(iat, bool):
+        return float(iat)
+    return float(arrived)
 
 
 class _Log:
@@ -105,7 +166,8 @@ class SignalsReceiver:
     def __init__(self, transmitter: str, on_end_sessions, tls: dict | None = None, headers=None,
                  events_requested=None, end_on=None, session_index=None, subject_attribute: str | None = None,
                  description: str | None = None, poll_interval_ms: int = 5000, max_events: int = 50, log=None,
-                 session_removal_retry_sec: float = SESSION_REMOVAL_RETRY_SEC) -> None:
+                 session_removal_retry_sec: float = SESSION_REMOVAL_RETRY_SEC,
+                 retry_clock_tolerance_sec: float = RETRY_CLOCK_TOLERANCE_SEC) -> None:
         if not callable(on_end_sessions):
             raise SamlError("config", "onEndSessions is required")
         if not re.match(r"https?://", transmitter or ""):
@@ -123,7 +185,8 @@ class SignalsReceiver:
         self._max_events = max_events
         self._log = log or _Log()
         self._removal_retry_sec = float(session_removal_retry_sec)
-        self._removal_failed_at: dict = {}  # jti -> when removing what it ends first failed; the poll thread only
+        self._retry_tolerance_sec = float(retry_clock_tolerance_sec)
+        self._windows = _FailureWindows()
         self._retries = _LocalRetries(self._log)
         self._refused_removals = 0  # in the SET being handled; the poll thread only
         self._config = None
@@ -366,12 +429,12 @@ class SignalsReceiver:
                 if self._refused_removals:
                     raise _RemovalRefused(
                         f"{self._refused_removals} removal(s) of the sessions it ends kept failing; retried locally")
-                self._removal_failed_at.pop(jti, None)
+                self._windows.done(jti)
                 self._ack.append(jti)
             except _ForgetPending as err:
                 self._log.warn(f"ssf: SET {jti} is left to be delivered again: {err}")
             except Exception as err:
-                self._removal_failed_at.pop(jti, None)
+                self._windows.done(jti)
                 description = str(err)
                 self._log.warn(f"ssf: SET {jti} refused: {description}")
                 kind = "invalid_key" if isinstance(err, SamlError) and err.code == "signature" else "invalid_request"
@@ -402,9 +465,11 @@ class SignalsReceiver:
         events = payload.get("events")
         if not isinstance(events, dict) or not events:
             raise SamlError("validation", "the SET carries no events")
+        # Toward revocation: a retry also ends what was created up to the tolerance after it.
+        when = _set_time(payload, time.time()) + self._retry_tolerance_sec
         for event_type, body in events.items():
             subject = subject_of(payload.get("sub_id") if payload.get("sub_id") is not None else (body or {}).get("subject") if isinstance(body, dict) else None, self._config["issuer"])
-            sessions = self._sessions_for(event_type, subject)
+            sessions = self._looking_up(jti, event_type, subject, when, body)
             ends = event_type in self._end_on and len(sessions) > 0
             event = SignalEvent(
                 type=event_type, payload=body or {}, subject=subject, jti=jti, sessions=sessions, ended=ends,
@@ -412,14 +477,14 @@ class SignalsReceiver:
                 txn=payload.get("txn") if isinstance(payload.get("txn"), str) else None,
             )
             if ends:
+                # The library's own removals come first, then the application's callback; a
+                # callback that throws is logged and the SET is still acknowledged.
+                for local_id in sessions:
+                    self._forgetting(jti, event_type, local_id, when)
                 try:
                     self._on_end(sessions, event)
                 except Exception as err:
                     self._log.error(f"ssf: onEndSessions threw for {event_type} (SET {jti} is still acknowledged): {err}")
-                    event.ended = False
-                if event.ended:
-                    for local_id in sessions:
-                        self._forgetting(jti, event_type, subject, local_id)
             for handler in [*(self._handlers.get(event_type) or []), *(self._handlers.get("*") or [])]:
                 try:
                     handler(event)
@@ -549,55 +614,109 @@ class SignalsReceiver:
         with self._subject_lock:
             self._subject_calls.insert(0, (True, "opaque", application))
 
-    def _forgetting(self, jti, event_type: str, subject: dict, local_id: str) -> None:
+    def _past_bound(self, jti, event_type: str, what: str, err: Exception) -> bool:
+        """For a failure while handling a SET: False within session_removal_retry_sec of the
+        SET's first failure (the caller leaves it to be delivered again); past that, logs it at
+        error level, counts the SET as refused, and returns True (the caller queues a retry)."""
+        now = time.time()
+        first = self._windows.first(jti, now)
+        if now - first < self._removal_retry_sec:
+            return False
+        self._log.error(
+            f"ssf: {what} for SET {jti} ({event_type}) has failed for {_failed_for(now, first)} "
+            f"({type(err).__name__}: {err}); the SET is refused and it is retried locally"
+        )
+        self._refused_removals += 1
+        return True
+
+    def _looking_up(self, jti, event_type: str, subject: dict, when: float, body) -> list:
+        """The sessions an event names. A lookup failure leaves the SET to be delivered again,
+        within the bound; past it the whole ending (lookup, removals, callback) is retried
+        locally and the SET is refused."""
+        try:
+            return self._sessions_for(event_type, subject)
+        except Exception as err:
+            if not self._past_bound(jti, event_type, "looking up the sessions it names", err):
+                raise _ForgetPending(f"a lookup failed ({type(err).__name__})") from err
+            self._retries.add(event_type, lambda: self._end_later(jti, event_type, subject, when, body),
+                              time.time() + self._retry_lifetime())
+            return []
+
+    def _end_later(self, jti, event_type: str, subject: dict, when: float, body) -> None:
+        """A local retry of an ending whose lookup failed: only sessions tracked at or before
+        when are removed, and the callback is told of those."""
+        if event_type not in self._end_on:
+            return
+        ended, failure = [], None
+        for local_id in self._sessions_for(event_type, subject):
+            try:
+                if self._forget(local_id, created_before=when):
+                    ended.append(local_id)
+            except Exception as err:
+                failure = err
+        if ended:
+            event = SignalEvent(type=event_type, payload=body or {}, subject=subject, jti=jti, sessions=ended,
+                                ended=True, iat=when, txn=None)
+            try:
+                self._on_end(ended, event)
+            except Exception as err:
+                self._log.error(f"ssf: onEndSessions threw for {event_type} (a local retry of SET {jti}): {err}")
+        if failure is not None:
+            raise failure  # kept on the list; the sessions already ended are not asked again
+
+    def _forgetting(self, jti, event_type: str, local_id: str, when: float) -> None:
         """Removes a session an event ends. A failure of any kind leaves the SET unacknowledged
         (_ForgetPending), until session_removal_retry_sec have passed since the SET's first
-        failure; past that it is logged at error level, the removal goes on the local retry
-        list, the rest of the SET is handled, and the SET is refused."""
+        failure; past that it is logged at error level, the removal (of a session tracked at or
+        before when) goes on the local retry list, the rest of the SET is handled, and the SET is
+        refused."""
         try:
             self._forget(local_id)
             return
         except Exception as err:
-            now = time.time()
-            first = now
-            if jti is not None:
-                if jti not in self._removal_failed_at:
-                    while len(self._removal_failed_at) >= _REMOVALS_REMEMBERED:
-                        self._removal_failed_at.pop(next(iter(self._removal_failed_at)))
-                    self._removal_failed_at[jti] = now
-                first = self._removal_failed_at[jti]
-            if jti is not None and now - first < self._removal_retry_sec:
+            if not self._past_bound(jti, event_type, "removing a session it ends", err):
                 raise _ForgetPending(f"a session it ends could not be removed ({type(err).__name__})") from err
-            self._log.error(
-                f"ssf: removing a session SET {jti} ({event_type}) ends has failed for {int(now - first)} s "
-                f"({type(err).__name__}: {err}); the SET is refused and the removal is retried locally"
-            )
-            self._retries.add(event_type, subject, lambda: self._forget(local_id), now + self._retry_lifetime())
-            self._refused_removals += 1
+            self._retries.add(event_type, lambda: self._forget(local_id, created_before=when),
+                              time.time() + self._retry_lifetime())
 
     def _retry_lifetime(self) -> float:
         cache = getattr(self._index, "cache", None)
         absolute = getattr(cache, "_absolute", 0) or 0
         return absolute if absolute > 0 else LOCAL_RETRY_DEFAULT_SEC
 
-    def _forget(self, local_id: str) -> None:
+    def _take(self, local_id: str, created_before):
+        if created_before is not None and getattr(self._index, "takes_created_before", False):
+            return self._index.take(local_id, created_before=created_before)
+        return self._index.take(local_id)
+
+    def _forget(self, local_id: str, created_before=None) -> bool:
+        """Takes the session out of the index and queues the Remove Subject calls it owes; True
+        when a session was taken. The index's peek() is optional: with it, the look-ups come
+        first, so a failure in one leaves the session in place for the SET delivered again."""
         with self._subject_lock:
             peek = getattr(self._index, "peek", None)
-            if not callable(peek):
-                record = self._index.take(local_id)
-                if record is None or not self._add_subjects:
-                    return
-                for kind, value in self._last_holder_of(record, local_id):
-                    self._queue_subject(False, kind, value)
-                return
-            # The look-ups come before the removal, so a failure in one leaves the session in
-            # place and the SET delivered again sends the Remove Subject call it owes.
-            record = peek(local_id)
-            gone = [] if record is None or not self._add_subjects else self._last_holder_of(record, local_id)
-            if self._index.take(local_id) is None:
-                return
+            gone = []
+            if callable(peek):
+                record = peek(local_id)
+                gone = [] if record is None or not self._add_subjects else self._last_holder_of(record, local_id)
+            taken = self._take(local_id, created_before)
+            if taken is None:
+                return False
+            if not self._add_subjects:
+                return True
             for kind, value in gone:
                 self._queue_subject(False, kind, value)
+            # Another process may have ended the person's other session between the look-up
+            # and the removal: checked again, and sent when nobody holds it now.
+            try:
+                again = self._last_holder_of(taken, local_id)
+            except Exception as err:
+                self._log.warn(f"ssf: checking a person's other sessions after a removal failed: {type(err).__name__}")
+                again = []
+            for kind, value in again:
+                if (kind, value) not in gone:
+                    self._queue_subject(False, kind, value)
+            return True
 
     def _last_holder_of(self, record: dict, local_id: str) -> list[tuple[str, str]]:
         """The identifiers of record that no other tracked session holds."""

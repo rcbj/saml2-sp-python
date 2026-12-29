@@ -7,6 +7,7 @@ from __future__ import annotations
 import base64
 import json
 import threading
+import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
@@ -142,7 +143,7 @@ def put_set(stub: _Stub, event_type: str, sub_id: dict, extra: dict | None = Non
         "iss": iss or stub.url,
         "aud": aud or "my-app",
         "jti": jti,
-        "iat": 1,
+        "iat": int(time.time()),
         "sub_id": sub_id,
         "events": {event_type: {"event_timestamp": 1, **(extra or {})}},
     }, key)
@@ -344,7 +345,7 @@ def test_a_session_that_could_not_be_removed_leaves_the_set_to_be_delivered_agai
     receiver.poll_once()  # the second delivery ends the session
     receiver.poll_once()
     assert jti in stub.acked and jti not in stub.errs
-    assert ended == [["L-f1"], ["L-f1"]]
+    assert ended == [["L-f1"]], "the callback runs once, after the removal succeeds"
     assert calls == ["L-f1", "L-f1"]
 
 
@@ -368,10 +369,10 @@ def test_a_session_removal_that_keeps_failing_refuses_the_set_and_is_retried_loc
     real = receiver._index.take
     away = {"on": True}
 
-    def take(local_id):
+    def take(local_id, **kwargs):
         if away["on"]:
             raise ConnectionError("the store is down")
-        return real(local_id)
+        return real(local_id, **kwargs)
 
     receiver._index.take = take
     jti = _fay_revoked(stub)
@@ -407,7 +408,7 @@ def test_the_session_removal_bound_runs_from_the_sets_first_failure(stub, monkey
     receiver.track("L-g1", login("gil", "IDP-G1"))
     receiver.track("L-g2", login("gil", "IDP-G2"))
 
-    def down(_local_id):
+    def down(_local_id, **_kwargs):
         raise ConnectionError("the store is down")
 
     receiver._index.take = down
@@ -424,8 +425,7 @@ def test_the_session_removal_bound_runs_from_the_sets_first_failure(stub, monkey
 
 def test_a_failed_look_up_while_ending_a_session_does_not_lose_its_remove_subject(stub):
     armed = {"on": False}
-    receiver = SignalsReceiver(transmitter=stub.url, on_end_sessions=lambda ids, event=None: armed.update(on=not armed.get("used")),
-                               log=_quiet())
+    receiver = SignalsReceiver(transmitter=stub.url, on_end_sessions=lambda ids, event=None: None, log=_quiet())
     receiver.start()
     receiver.stop()
     receiver.track("L-h1", login("hal", "IDP-H1"))
@@ -441,8 +441,160 @@ def test_a_failed_look_up_while_ending_a_session_does_not_lose_its_remove_subjec
         return real(person)
 
     receiver._index.by_person = by_person
+    real_peek = receiver._index.peek
+
+    def peek(local_id):
+        armed.update(on=not armed.get("used"))
+        return real_peek(local_id)
+
+    receiver._index.peek = peek
     jti = put_set(stub, EVENT["session_revoked"], {"format": "complex", "user": {"format": "iss_sub", "iss": stub.url, "sub": "urn:uuid:hal"}, "session": {"format": "opaque", "id": "IDP-H1"}})
     for _ in range(4):
         receiver.poll_once()
     assert jti in stub.acked and jti not in stub.errs
     assert ("iss_sub", "urn:uuid:hal") in removed
+
+
+@pytest.mark.parametrize("later, kept", [(120, True), (30, False)])
+def test_a_local_retry_ends_only_sessions_tracked_by_the_sets_iat_plus_the_tolerance(stub, later, kept):
+    receiver = SignalsReceiver(transmitter=stub.url, on_end_sessions=lambda ids, event=None: None, log=_quiet(),
+                               session_removal_retry_sec=0)
+    receiver.start()
+    receiver.stop()
+    receiver.track("L-k1", login("kim", "IDP-K1"))
+    real = receiver._index.take
+    away = {"on": True}
+
+    def take(local_id, **kwargs):
+        if away["on"]:
+            raise ConnectionError("the store is down")
+        return real(local_id, **kwargs)
+
+    receiver._index.take = take
+    jti = put_set(stub, EVENT["session_revoked"], {"format": "complex", "user": {"format": "iss_sub", "iss": stub.url, "sub": "urn:uuid:kim"}, "session": {"format": "opaque", "id": "IDP-K1"}})
+    receiver.poll_once()
+    receiver.poll_once()
+    assert jti in stub.errs and len(receiver._retries) == 1
+    receiver._index.cache._clock = lambda: time.time() + later  # signed in again, after the SET
+    receiver.track("L-k1", login("kim", "IDP-K1"))
+    away["on"] = False
+    receiver.poll_once()
+    assert receiver._index.contains("L-k1") is kept, "kept only past the 60 s clock tolerance"
+    assert len(receiver._retries) == 0
+
+
+def test_a_lookup_failure_leaves_the_set_to_be_delivered_again_then_is_refused_and_retried(stub):
+    ended = []
+    receiver = SignalsReceiver(transmitter=stub.url, on_end_sessions=lambda ids, event=None: ended.append(list(ids)),
+                               log=_quiet())
+    receiver.start()
+    receiver.stop()
+    receiver.track("L-m1", login("mia", "IDP-M1"))
+    real = receiver._index.by_idp_session
+    away = {"on": True}
+
+    def by_idp_session(sid):
+        if away["on"]:
+            raise ConnectionError("the store is down")
+        return real(sid)
+
+    receiver._index.by_idp_session = by_idp_session
+    jti = put_set(stub, EVENT["session_revoked"], {"format": "complex", "user": {"format": "iss_sub", "iss": stub.url, "sub": "urn:uuid:mia"}, "session": {"format": "opaque", "id": "IDP-M1"}})
+    receiver.poll_once()
+    receiver.poll_once()
+    assert jti not in stub.errs and jti not in stub.acked, "delivered again"
+    receiver._removal_retry_sec = 0
+    receiver.poll_once()
+    receiver.poll_once()
+    assert jti in stub.errs and len(receiver._retries) == 1
+    away["on"] = False
+    receiver.poll_once()
+    assert not receiver._index.contains("L-m1")
+    assert ended == [["L-m1"]]
+
+
+def test_the_librarys_removals_run_before_a_callback_that_throws_and_the_set_is_acknowledged(stub):
+    receiver = None
+    at_callback = []
+
+    def on_end(ids, event=None):
+        at_callback.append([receiver._index.contains(local_id) for local_id in ids])
+        raise RuntimeError("the application's callback failed")
+
+    receiver = SignalsReceiver(transmitter=stub.url, on_end_sessions=on_end, log=_quiet())
+    receiver.start()
+    receiver.stop()
+    receiver.track("L-n1", login("noa", "IDP-N1"))
+    jti = put_set(stub, EVENT["account_disabled"], {"format": "iss_sub", "iss": stub.url, "sub": "urn:uuid:noa"})
+    receiver.poll_once()
+    receiver.poll_once()
+    assert at_callback == [[False]], "removed before the callback ran"
+    assert jti in stub.acked and jti not in stub.errs
+
+
+def test_two_processes_ending_a_persons_last_two_sessions_at_once_still_send_remove_subject():
+    from saml2_sp.token_cache import MemoryRecordStore
+
+    shared = MemoryRecordStore()
+    receivers = [SignalsReceiver(transmitter="http://127.0.0.1:1", on_end_sessions=lambda ids, event=None: None,
+                                 session_index=MemorySessionIndex(store=shared), log=_quiet()) for _ in range(2)]
+    receivers[0].track("L-p1", login("pat", "IDP-P1"))
+    receivers[1].track("L-p2", login("pat", "IDP-P2"))
+    removed = []
+    barrier = threading.Barrier(2)
+    for receiver in receivers:
+        queue = receiver._queue_subject
+        receiver._queue_subject = (lambda queue: lambda add, kind, value: (removed.append(value) if not add else None, queue(add, kind, value)))(queue)
+        real = receiver._index.take
+
+        def take(local_id, real=real, **kwargs):
+            barrier.wait(timeout=5)  # both have looked up the other's session
+            return real(local_id, **kwargs)
+
+        receiver._index.take = take
+    threads = [threading.Thread(target=receivers[0]._forget, args=("L-p1",)),
+               threading.Thread(target=receivers[1]._forget, args=("L-p2",))]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert "urn:uuid:pat" in removed
+
+
+def test_the_failure_windows_hold_as_many_as_the_retry_list_and_an_evicted_jti_is_past_the_bound():
+    from saml2_sp.ssf import receiver as receiver_module
+
+    assert receiver_module._FailureWindows()._limit == receiver_module.LOCAL_RETRIES_MAX
+    windows = receiver_module._FailureWindows(limit=2)
+    assert windows.first("a", 10.0) == 10.0
+    windows.first("b", 11.0)
+    windows.first("c", 12.0)  # evicts "a"
+    assert windows.first("a", 13.0) == float("-inf")
+    assert windows.first("c", 14.0) == 12.0
+    windows.done("a")
+    assert windows.first("a", 15.0) == 15.0
+
+
+def test_a_poll_spends_a_bounded_turn_on_the_retry_list_and_every_entry_gets_one():
+    from saml2_sp.ssf import receiver as receiver_module
+
+    tried = []
+
+    def failing(name):
+        def remove():
+            tried.append(name)
+            raise ConnectionError("down")
+        return remove
+
+    retries = receiver_module._LocalRetries(_quiet(), per_poll=3)
+    for name in "abcde":
+        retries.add("e", failing(name), float("inf"))
+    retries.run(0.0)
+    assert tried == ["a", "b", "c"]
+    retries.run(0.0)
+    assert tried == ["a", "b", "c", "d", "e", "a"]
+    assert len(retries) == 5
+    idle = receiver_module._LocalRetries(_quiet(), per_poll_sec=0)
+    idle.add("e", failing("x"), float("inf"))
+    idle.run(0.0)
+    assert "x" not in tried

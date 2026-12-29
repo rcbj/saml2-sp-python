@@ -8,7 +8,7 @@ import logging
 import threading
 from datetime import datetime, timezone
 
-from saml2_sp.token_cache import _CAS_ATTEMPTS, CacheContentionError, MemoryRecordStore, SealedCache, warn_once
+from saml2_sp.token_cache import _CAS_ATTEMPTS, CacheContentionError, KeyUnavailableError, MemoryRecordStore, SealedCache, warn_once
 
 DEFAULT_SUBJECT_ATTRIBUTE = "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier"
 MAIL_ATTRIBUTES = [
@@ -114,12 +114,23 @@ class MemorySessionIndex:
     def remove(self, local_id: str) -> None:
         self._cache.delete(local_id)
 
-    def take(self, local_id: str):
-        """Remove ``local_id`` and return it, even when it has already expired."""
+    # take() accepts created_before; a receiver passes it only to an index that says so.
+    takes_created_before = True
+
+    def take(self, local_id: str, created_before=None):
+        """Remove ``local_id`` and return it, even when it has already expired.
+
+        With created_before (seconds since the epoch), only a session tracked at or before it,
+        compared to the second; a session under a key this process does not hold then raises
+        KeyUnavailableError, since its age cannot be judged."""
         slot = self._cache.slot(local_id)
         for _ in range(_CAS_ATTEMPTS):
             body, version = self._cache._read_slot(slot)
+            if body is None and version is not None and created_before is not None:
+                raise KeyUnavailableError("a session is sealed under a key this process does not hold")
             if body is None:
+                return None
+            if created_before is not None and int(float(body.get("created_at") or 0)) > float(created_before):
                 return None
             if self._cache._cas(slot, version, None):
                 self._cache._unlist(slot, body.get("entry"))
