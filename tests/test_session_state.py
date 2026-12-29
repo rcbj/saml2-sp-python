@@ -453,7 +453,8 @@ def test_an_unknown_kid_is_a_miss_and_a_removal_still_removes_it():
     MemorySessionIndex(store=store, cache_key_provider=_static()).add(_session("L-1"))
     other = MemorySessionIndex(store=store, cache_key_provider=StaticCacheKeyProvider({"k2": KEY_2}, "k2", INDEX))
     assert not other.contains("L-1") and store.get(other.cache.slot("L-1")) is not None
-    assert other.by_person("urn:uuid:alice") == []
+    with pytest.raises(token_cache.KeyUnavailableError):
+        other.by_person("urn:uuid:alice")  # never read as "nobody"
     assert MemorySessionIndex(store=store, cache_key_provider=_static()).by_person("urn:uuid:alice") == ["L-1"]
     other.remove("L-1")
     assert store.get(other.cache.slot("L-1")) is None
@@ -510,3 +511,129 @@ def test_an_entry_is_listed_before_it_is_written():
 
     MemorySessionIndex(store=_Watching()).add(_session("L-1"))
     assert seen and all(seen)
+
+
+# -- the second review: keys unavailable, replace order, versions, bounds -------------------
+
+
+def test_an_index_under_an_unknown_key_is_never_overwritten_or_read_as_empty():
+    store = MemoryRecordStore()
+    old = MemorySessionIndex(store=store, cache_key_provider=_static())
+    old.add(_session("L-a"))
+    new_only = MemorySessionIndex(store=store, cache_key_provider=StaticCacheKeyProvider({"k2": KEY_2}, "k2", INDEX))
+    with pytest.raises(token_cache.KeyUnavailableError):
+        new_only.add(_session("L-b"))
+    with pytest.raises(token_cache.KeyUnavailableError):
+        new_only.by_person("urn:uuid:alice")
+    assert store.get(new_only.cache.slot("L-b")) is None, "nothing is written when the listing cannot be read"
+    assert old.by_person("urn:uuid:alice") == ["L-a"], "the other process's listing is intact"
+    rolling = MemorySessionIndex(store=store, cache_key_provider=StaticCacheKeyProvider({"k1": KEY_1, "k2": KEY_2}, "k2", INDEX))
+    rolling.add(_session("L-b"))
+    assert sorted(rolling.by_person("urn:uuid:alice")) == ["L-a", "L-b"]
+
+
+def test_replace_lists_the_new_names_before_it_writes():
+    cache = SealedCache(MemoryRecordStore(), key_provider=_static(), namespace="t", index=lambda e: [("sub", e.get("p"))])
+    cache.set("s", {"p": "x"})
+    _entry, version = cache.read("s", touch=False)
+
+    def fail(*_args, **_kwargs):
+        raise ConnectionError("the store went away after the write")
+
+    cache._unlist = fail
+    with pytest.raises(ConnectionError):
+        cache.replace("s", version, {"p": "y"})
+    assert [entry["p"] for entry in cache.entries_by("sub", "y")] == ["y"], "the written entry is listed"
+
+
+def test_versions_stay_below_two_to_the_fifty_two():
+    cache = SealedCache(MemoryRecordStore(), key_provider=_static(), namespace="t")
+    for n in range(50):
+        cache.set(f"s{n}", {"n": n})
+        assert 0 < cache.read(f"s{n}", touch=False)[1] < 2 ** 52
+
+
+def test_base64url_must_be_the_one_encoding():
+    assert token_cache._unb64u("AA") == b"\x00" and token_cache._unb64u("AAA") == b"\x00\x00"
+    for stray in ("AB", "AAB"):  # the same bytes, with bits set that no encoder writes
+        with pytest.raises(ValueError):
+            token_cache._unb64u(stray)
+
+
+def test_the_identity_keyed_lock_is_dropped_with_its_store():
+    import gc
+
+    class _Unhashable(_JsonStore):
+        __hash__ = None
+
+    store = _Unhashable()
+    SealedCache(store)
+    key = id(store)
+    assert key in token_cache._store_locks_by_id
+    del store
+    gc.collect()
+    assert key not in token_cache._store_locks_by_id
+
+
+def test_a_write_that_keeps_losing_gives_up_after_a_small_bound():
+    class _Losing(MemoryRecordStore):
+        calls = 0
+
+        def compare_and_set(self, slot, expected_version, record):
+            type(self).calls += 1
+            return False
+
+    cache = SealedCache(_Losing(), key_provider=_static(), namespace="t")
+    with pytest.raises(token_cache.CacheContentionError):
+        cache.set("s", {"n": 1})
+    assert _Losing.calls <= token_cache._CAS_ATTEMPTS <= 100
+
+
+def test_the_bound_drops_an_ended_session_before_the_oldest():
+    index = MemorySessionIndex(max_entries=3)
+    index.add(_session("b"))
+    index.add(_session("c"))
+    index.add(_session("a", expires_at=datetime.now(timezone.utc) - timedelta(seconds=1)))
+    index.add(_session("d"))
+    assert index.contains("b") and index.contains("c") and index.contains("d")
+    assert len(index.cache) == 3
+
+
+def test_a_rolling_upgrade_over_a_shared_replay_cache_still_refuses_a_replay():
+    from saml2_sp.replay import check_and_record, legacy_replay_key
+
+    until = datetime.now(timezone.utc) + timedelta(minutes=5)
+    shared = MemoryReplayCache()
+    assert shared.check_and_record("https://idp.example _old", until) is False  # an older node
+    assert check_and_record(shared, "https://idp.example", "_old", until) is True
+    assert check_and_record(shared, "https://idp.example", "_old", until, legacy_replay_keys=False) is False
+    assert check_and_record(shared, "https://idp.example", "_new", until) is False
+    assert not shared.seen(legacy_replay_key("https://idp.example", "_new")), "the legacy key is only read"
+    assert shared.seen(replay_key("https://idp.example", "_new"))
+    assert check_and_record(shared, "https://idp.example", "_new", until) is True
+
+
+def test_take_gives_up_after_a_small_bound():
+    class _Flaky(MemoryRecordStore):
+        losing = False
+
+        def compare_and_set(self, slot, expected_version, record):
+            if self.losing:
+                return False
+            return super().compare_and_set(slot, expected_version, record)
+
+    store = _Flaky()
+    index = MemorySessionIndex(store=store)
+    index.add(_session("L-1"))
+    store.losing = True
+    with pytest.raises(token_cache.CacheContentionError):
+        index.take("L-1")
+
+
+@pytest.mark.parametrize("event", ["account_disabled", "credential_compromise", "sessions_revoked", "account_purged"])
+def test_an_account_wide_event_naming_one_session_ends_every_session_of_the_user(receiver_over_shared_store, event):
+    stub, receiver, there, ended = receiver_over_shared_store
+    _seed(there)
+    put_set(stub, EVENT[event], {"format": "complex", "user": _alice(stub), "session": {"format": "opaque", "id": "IDP-A1"}})
+    receiver.poll_once()
+    assert ended == [["alice-1", "alice-2"]] and _left(there) == {"bob-1"}

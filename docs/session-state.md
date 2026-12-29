@@ -83,6 +83,16 @@ The receiver ends the sessions the event names and removes them from the index, 
 | RISC `sessions-revoked`, `account-disabled`, `account-purged`, `credential-compromise` | every session of the person (as before) |
 | CAEP `credential-change`, `token-claims-change`, RISC `identifier-changed` | nothing, as before: handled when delivered, but not ending a session by default, and `identifier-changed` is not requested by default, so the defaults are those of earlier releases. Opt in with `end_on=[*DEFAULT_ENDING_EVENTS, *OPTIONAL_ENDING_EVENTS]`, and add `EVENT["identifier_changed"]` to `events_requested` |
 
+
+## Rolling key rotation, contention, and upgrades
+
+- **An index record under a key this process does not hold** raises `KeyUnavailableError` (from `saml2_sp.token_cache`): a look-up by person, email or provider session is never read as "nobody", and a write never overwrites a listing another process made. During a key rotation give every process every key still in use (the old ones by `kid`, the new one current) before any process writes with the new key.
+- **A write that keeps losing its compare-and-set** gives up after a small bound and raises `CacheContentionError`, rather than making thousands of round trips to the store.
+- **Versions** are integers below 2^52, so they stay exact in JSON, BSON and a signed 64-bit column.
+- **An entry's listings** are written before the entry and again after it, on a new entry and on a replacement alike, so a failure part-way never leaves an entry that a revocation cannot find.
+- **The replay cache during a rolling upgrade**: releases before 0.2.0 recorded `issuer + " " + assertion ID` unhashed. With `legacy_replay_keys=True` (the default in this release; `ServiceProvider(..., legacy_replay_keys=False)` turns it off) a new node also checks that key, so an assertion an older node accepted from a shared replay cache is not accepted again. The legacy key is only read when the cache has `seen(key)` (`MemoryReplayCache` does); a cache without it is asked with `check_and_record`, which records it too. Older nodes never check the hashed key, so upgrade in one direction only: drain the older nodes, or let their assertions' validity windows pass, before a downgrade or a mixed rollback.
+- **An account-wide event naming one session** (a complex subject with `user` and `session`) ends every session of the user; only CAEP `session-revoked` is narrowed to the session it names.
+
 ## Redaction
 
 The resolved configuration's `repr` replaces every private key, secret and password; key providers, the index, its store and the replay cache print no key, no entry and no assertion ID. No log line or error message carries a key.
