@@ -60,6 +60,7 @@ REDACTED = "<redacted>"
 SECRET_FIELDS = frozenset((
     "access_token", "refresh_token", "id_token", "client_secret", "clientSecret",
     "privateKeyPem", "dpopKeyPem", "encryptionKeys", "key", "password", "assertion",
+    "code_verifier", "nonce", "state",
 ))
 
 _log = logging.getLogger(__name__)
