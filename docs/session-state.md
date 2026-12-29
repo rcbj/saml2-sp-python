@@ -15,8 +15,9 @@ Everything that needs nothing outside the process is on; everything that needs t
 | Session index entries sealed with AES-256-GCM | On, with a random key made when the index is built | `MemorySessionIndex(store=..., cache_key_provider=...)` for a store several processes share |
 | Hashed slot keys | On: HMAC-SHA-256 with the provider's index key, SHA-256 with no provider | — |
 | Replay cache records a hash of the issuer and assertion ID | On | — |
-| Idle timeout | 24 hours | `idle_timeout_ms`, `0` turns it off |
+| Idle timeout | Off | `idle_timeout_ms` (milliseconds) |
 | Absolute lifetime | 30 days | `absolute_lifetime_ms`, `0` turns it off |
+| Ending sessions on `credential-change` and `token-claims-change` | Off | `end_on=[*DEFAULT_ENDING_EVENTS, *CREDENTIAL_ENDING_EVENTS]` |
 | The session's own end (`SessionNotOnOrAfter`, or `expires_at`) | Checked at read, as before | — |
 | Compare-and-set writes | On in the built-in store | `compare_and_set` on a store you supply |
 | Removal on Shared Signals events | On once the application runs a `SignalsReceiver`; nothing changes without one | `end_on=` |
@@ -60,7 +61,11 @@ The replay cache is handed `replay_key(issuer, assertion_id)`, `base64url(SHA-25
 
 ## Lifetimes
 
-Each entry carries `created_at` and `last_used_at`, checked at every read beside the session's own end: an entry unused for longer than the idle timeout, older than the absolute lifetime, or past its `expires_at`, is deleted and read as no session. `contains()` is a use; the receiver's lookups are not. There are no timers; `last_used_at` is written back at most once a minute by compare-and-set. `max_entries` (100 000) still bounds the built-in store at the insert: expired sessions go first, then the oldest.
+Each entry carries `created_at` and `last_used_at`, checked at every read beside the session's own end: an entry unused for longer than the idle timeout, older than the absolute lifetime, or past its `expires_at`, is deleted and read as no session.
+
+**The idle timeout is off by default.** The receiver's lookups are not a use, so with an idle timeout an entry the application never reads would expire, and a later Shared Signals revocation could no longer find that session. Turn it on (`idle_timeout_ms`) only when the application reads the index on every request. The absolute lifetime (30 days) stays on.
+
+`contains()` is a use; the receiver's lookups are not. There are no timers; `last_used_at` is written back at most once a minute by compare-and-set. `max_entries` (100 000) still bounds the built-in store at the insert: expired sessions go first, then the oldest.
 
 ## Shared Signals
 
@@ -71,7 +76,7 @@ The receiver ends the sessions the event names and removes them from the index, 
 | CAEP `session-revoked` | that IdP session when the subject names one, else every session of the person |
 | RISC `sessions-revoked`, `account-disabled`, `account-purged`, `credential-compromise` | every session of the person (as before) |
 | RISC `identifier-changed` | every session of the person: they are indexed under the identifier that changed. New, and now requested by default |
-| CAEP `credential-change`, `token-claims-change` | nothing, as before: the service provider caches no token or claim a new sign-in would replace |
+| CAEP `credential-change`, `token-claims-change` | nothing, as before: the service provider caches no token or claim a new sign-in would replace. Opt in with `end_on=[*DEFAULT_ENDING_EVENTS, *CREDENTIAL_ENDING_EVENTS]` |
 
 ## Redaction
 

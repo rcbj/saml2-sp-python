@@ -7,7 +7,7 @@ from saml2_sp.config import read_config_file, resolve_config
 from saml2_sp.errors import SamlError, SamlStatus
 from saml2_sp.replay import MemoryReplayCache, replay_key
 from saml2_sp.service_provider import ServiceProvider
-from saml2_sp.ssf.events import CAEP_EVENTS, DEFAULT_ENDING_EVENTS, DEFAULT_EVENTS_REQUESTED, EVENT, RISC_EVENTS, subject_of
+from saml2_sp.ssf.events import CAEP_EVENTS, CREDENTIAL_ENDING_EVENTS, DEFAULT_ENDING_EVENTS, DEFAULT_EVENTS_REQUESTED, EVENT, RISC_EVENTS, subject_of
 from saml2_sp.ssf.receiver import SignalEvent, SignalsReceiver
 from saml2_sp.ssf.session_index import DEFAULT_SUBJECT_ATTRIBUTE, MemorySessionIndex, tracked_from
 from saml2_sp.token_cache import (
@@ -29,6 +29,7 @@ __all__ = [
     "StaticCacheKeyProvider",
     "harden_process",
     "replay_key",
+    "CREDENTIAL_ENDING_EVENTS",
     "DEFAULT_ENDING_EVENTS",
     "DEFAULT_EVENTS_REQUESTED",
     "DEFAULT_SUBJECT_ATTRIBUTE",
