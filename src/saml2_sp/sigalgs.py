@@ -89,13 +89,18 @@ JWS_ALGS = {
 }
 
 
+class KeyPolicyError(ValueError):
+    """A JWK this library's own key policy refuses (check_jwk). Its text is this library's and may
+    reach a caller; any other failure to read a key carries a library's text and must not."""
+
+
 def _b64u(value) -> bytes:
     """Strict base64url for a JWK member: the value must be exactly what its octets encode to."""
     if not isinstance(value, str) or not _B64URL.fullmatch(value) or len(value) % 4 == 1:
-        raise ValueError("a key member is not base64url")
+        raise KeyPolicyError("a key member is not base64url")
     raw = base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
     if base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii") != value:
-        raise ValueError("a key member is not base64url")
+        raise KeyPolicyError("a key member is not base64url")
     return raw
 
 
@@ -163,30 +168,35 @@ def key_fits(jwk: dict, alg: str) -> bool:
 
 
 def check_jwk(jwk: dict, alg: str) -> None:
-    """The policy every JWS key meets, whichever provider then verifies with it. ValueError when the
-    key does not fit alg (RFC 8725 section 3.1), is RSA under 2048 bits or with an exponent that is
+    """The policy every JWS key meets, whichever provider then verifies with it. KeyPolicyError when
+    the key does not fit alg (RFC 8725 section 3.1), is RSA under 2048 bits or with an exponent that is
     below 3 or even, or has members of the wrong length."""
     if not key_fits(jwk, alg):
-        raise ValueError(f"the {jwk.get('kty') if isinstance(jwk, dict) else ''} key does not fit {alg}")
+        raise KeyPolicyError(f"the {jwk.get('kty') if isinstance(jwk, dict) else ''} key does not fit {alg}")
     kty = JWS_ALGS[alg]
     if kty == "RSA":
         n, e = _uint(jwk.get("n")), _uint(jwk.get("e"))
         if n.bit_length() < MIN_RSA_BITS:
-            raise ValueError(f"the RSA key has {n.bit_length()} bits, under {MIN_RSA_BITS}")
+            raise KeyPolicyError(f"the RSA key has {n.bit_length()} bits, under {MIN_RSA_BITS}")
         if e < 3 or e % 2 == 0:
-            raise ValueError("the RSA exponent is below 3 or even")
+            raise KeyPolicyError("the RSA exponent is below 3 or even")
     elif kty == "EC":
         crv = _ECDSA[alg][0]
         size = _EC[crv][1]
         x, y = _b64u(jwk.get("x")), _b64u(jwk.get("y"))
         if len(x) != size or len(y) != size:
-            raise ValueError(f"the {crv} key's coordinates are not {size} octets")
+            raise KeyPolicyError(f"the {crv} key's coordinates are not {size} octets")
     elif kty == "OKP":
         _cls, key_size, _sig_size = _OKP[jwk["crv"]]
         if len(_b64u(jwk.get("x"))) != key_size:
-            raise ValueError(f"the {jwk['crv']} key is not {key_size} octets")
+            raise KeyPolicyError(f"the {jwk['crv']} key is not {key_size} octets")
         # A point that is not on the curve is refused here, as it was before joserfc read the key.
-        _cls.from_public_bytes(_b64u(jwk.get("x")))
+        try:
+            _cls.from_public_bytes(_b64u(jwk.get("x")))
+        except KeyPolicyError:
+            raise
+        except Exception:  # noqa: BLE001 - cryptography's text is not this policy's
+            raise KeyPolicyError(f"the {jwk['crv']} key is not a valid public key") from None
 
 
 def jws_key(jwk: dict, alg: str) -> JwsKey:

@@ -13,11 +13,14 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import re
 
 from saml2_sp import jose
 from saml2_sp.errors import SamlError
-from saml2_sp.sigalgs import JWS_ALGS, key_fits
+from saml2_sp.sigalgs import JWS_ALGS, KeyPolicyError, key_fits
+
+_log = logging.getLogger(__name__)
 
 ALGS = {alg: {"kty": kty} for alg, kty in JWS_ALGS.items()}
 SUPPORTED_JWS_ALGS = list(ALGS)
@@ -73,8 +76,11 @@ def verify_compact_jws(token: str, keys: list[dict]) -> dict:
     for jwk in candidates:
         try:
             key = jose.import_key(jwk, alg)
-        except Exception as err:
+        except KeyPolicyError as err:  # this library's own key-policy text
             raise SamlError("signature", f"the transmitter's key {jwk.get('kid') or ''} cannot be read: {err}") from err
+        except Exception as err:  # noqa: BLE001 - a library's text never reaches the caller
+            _log.debug("the transmitter's key %s cannot be read: %s: %s", jwk.get("kid"), type(err).__name__, err)
+            raise SamlError("signature", f"the transmitter's key {jwk.get('kid') or ''} cannot be read") from None
         if jose.verify_compact(token, key, alg):
             return {"header": header, "payload": payload}
     raise SamlError("signature", "the SET's signature does not verify against the transmitter's keys")

@@ -13,6 +13,8 @@ from __future__ import annotations
 import base64
 import json
 import re
+import subprocess
+import sys
 import warnings
 from pathlib import Path
 
@@ -54,6 +56,11 @@ def _spare_bit(value: str) -> str:
 
 def test_importing_the_library_leaves_joserfc_s_registry_alone():
     assert not any(isinstance(model, jose._IyaAlgorithm) for model in JWSRegistry.algorithms.values())
+    # joserfc's own list, read in a process that never imported this library.
+    alone = subprocess.run([sys.executable, "-c", "import json; from joserfc.jws import JWSRegistry; "
+                            "print(json.dumps(list(JWSRegistry.recommended)))"],
+                           capture_output=True, text=True, check=True)
+    assert list(JWSRegistry.recommended) == json.loads(alone.stdout)
     key = RSAKey.generate_key(2048)
     assert JWSRegistry.guess_algorithm(key, JWSRegistry.Strategy.SECURITY) is not None
     token = joserfc_jws.serialize_compact({"alg": "RS256"}, b"plain", key)
@@ -114,6 +121,21 @@ def test_a_non_canonical_jwk_member_is_refused(name, member):
     jwk[member] = _spare_bit(jwk[member])
     with pytest.raises(SamlError, match="cannot be read"):
         verify_compact_jws(vector["token"], [jwk])
+
+
+def test_a_key_a_library_cannot_read_gets_the_fixed_message(caplog):
+    """A composite key whose ECDSA point is off the curve: cryptography's text stays in the log."""
+    vector = _vector("ML-DSA-44-ES256-draft07")
+    jwk = dict(vector["jwks"]["keys"][0])
+    pub = bytearray(base64.urlsafe_b64decode(jwk["pub"] + "=" * (-len(jwk["pub"]) % 4)))
+    pub[-1] ^= 0x01  # the last octet of y: the point is no longer on P-256
+    jwk["pub"] = base64.urlsafe_b64encode(bytes(pub)).rstrip(b"=").decode()
+    with caplog.at_level("DEBUG", logger="saml2_sp.ssf.jws"):
+        with pytest.raises(SamlError) as caught:
+            verify_compact_jws(vector["token"], [jwk])
+    assert caught.value.code == "signature"
+    assert str(caught.value) == f"the transmitter's key {jwk['kid']} cannot be read"
+    assert "cannot be read" in caplog.text
 
 
 def test_a_set_over_the_size_limit_has_its_own_message():
