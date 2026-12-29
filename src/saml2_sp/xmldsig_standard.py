@@ -54,6 +54,9 @@ def verify(el: etree._Element, cert: x509.Certificate, digests: list[str]) -> et
         digest_algorithms=frozenset(DigestAlgorithm(uri) for uri in digests),
         default_reference_c14n_method=CanonicalizationMethod.CANONICAL_XML_1_0,
         verification_time=cert.not_valid_before_utc,
+        # Pure ML-DSA with the EMPTY context only: without this, signxml would verify with
+        # whatever SignatureContext the document itself names.
+        signature_context=b"",
     )
     result = XMLVerifier().verify(el, x509_cert=cert, expect_config=config, id_attribute="ID")
     if result.signed_xml is None:

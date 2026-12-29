@@ -73,6 +73,11 @@ def verify_signed(el: etree._Element, certs: list, what: str) -> str | None:
     sig_alg = _algorithm(signed_info, "SignatureMethod")
     if sig_alg not in SIGNATURE_ALGORITHMS:
         raise SamlError("signature", f"{what}'s signature uses {sig_alg or '(none)'}, which is refused (accepted: {', '.join(SIGNATURE_ALGORITHMS.values())}; SHA-1 is not)")
+    method_el = child(signed_info, NS["ds"], "SignatureMethod")
+    if method_el is not None and any(isinstance(c.tag, str) for c in method_el):
+        # A SignatureMethod takes no parameters here: ML-DSA XML signatures require the empty
+        # context, and no accepted method has another parameter.
+        raise SamlError("signature", f"{what}'s SignatureMethod carries parameters, which are refused (ML-DSA XML signatures require the empty context)")
     refs = children(signed_info, NS["ds"], "Reference")
     if len(refs) != 1:
         raise SamlError("signature", f"{what}'s signature has {len(refs)} references; exactly one is accepted")

@@ -90,9 +90,13 @@ JWS_ALGS = {
 
 
 def _b64u(value) -> bytes:
-    if not isinstance(value, str) or not _B64URL.fullmatch(value):
+    """Strict base64url for a JWK member: the value must be exactly what its octets encode to."""
+    if not isinstance(value, str) or not _B64URL.fullmatch(value) or len(value) % 4 == 1:
         raise ValueError("a key member is not base64url")
-    return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+    raw = base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+    if base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii") != value:
+        raise ValueError("a key member is not base64url")
+    return raw
 
 
 def _uint(value) -> int:

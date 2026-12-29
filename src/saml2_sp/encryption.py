@@ -159,7 +159,8 @@ def _oaep(method, alg: str, encrypted_key, key: DecryptionKey) -> bytes:
                 _refuse(f"the OAEP mask generation function {mgf_uri} is not supported")
     _cipher_value(encrypted_key)
     if method is not None and child(method, NS["xenc"], "OAEPparams") is not None:
-        # No OAEP label is used; one that was would not decrypt, as before.
+        # No OAEP label is accepted: an OAEPparams element is refused (before python-xmlsec, it was
+        # ignored, and a message that used a label failed to decrypt).
         raise _Failed()
     try:
         return xmlenc_standard.unwrap_rsa(encrypted_key, key.key)

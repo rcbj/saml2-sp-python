@@ -25,7 +25,8 @@ from saml2_sp.xml import NS, child
 
 
 def _detached(el: etree._Element) -> etree._Element:
-    copied = etree.fromstring(etree.tostring(el))
+    # with_tail=False: text after the element in its document is not part of it.
+    copied = etree.fromstring(etree.tostring(el, with_tail=False))
     key_info = child(copied, NS["ds"], "KeyInfo")
     if key_info is not None:
         copied.remove(key_info)

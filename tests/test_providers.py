@@ -65,9 +65,13 @@ def test_a_standard_row_is_the_library_s_own_and_an_iya_row_is_not():
     Signature row is a signxml SignatureMethod. When a library gains an iya row, this fails, which
     is the prompt to flip it."""
     for alg, row in providers.JWS.items():
-        model = JWSRegistry.algorithms[alg]
+        model = jose._Registry.algorithms[alg]
         ours = isinstance(model, jose._IyaAlgorithm)
         assert ours == (row["provider"] == providers.IYA), alg
+        if not ours:
+            assert model is JWSRegistry.algorithms[alg], alg
+        else:
+            assert not isinstance(JWSRegistry.algorithms.get(alg), jose._IyaAlgorithm), alg
     known = {method.value for method in SignatureMethod}
     for uri, row in providers.XML_SIGNATURE.items():
         assert (uri in known) == (row["provider"] == providers.STANDARD), uri
@@ -152,3 +156,11 @@ def test_standard_and_iya_rows_verify_and_decrypt_in_parallel(_switch_often):
         worker.join(120)
     assert not any(worker.is_alive() for worker in workers)
     assert not failures, failures
+
+
+def test_python_xmlsec_imports_with_this_lxml():
+    """python-xmlsec refuses to import unless lxml uses the libxml2 it was built with; the pins in
+    pyproject.toml keep the two together (the CI job lowest-xml-libraries checks the low end)."""
+    import xmlsec
+
+    assert xmlsec.get_libxml_version()

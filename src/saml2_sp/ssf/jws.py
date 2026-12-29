@@ -25,10 +25,14 @@ _B64URL = re.compile(r"^[A-Za-z0-9_-]*$")
 
 
 def _b64url(value: str, what: str) -> bytes:
-    if not _B64URL.match(value or ""):
+    """Strict base64url: the value must be exactly what its octets encode to (no padding, and no
+    unused bits set in the last character), so one token has one spelling."""
+    if not _B64URL.match(value or "") or len(value) % 4 == 1:
         raise SamlError("signature", f"the SET's {what} is not base64url")
-    pad = "=" * ((4 - len(value) % 4) % 4)
-    return base64.urlsafe_b64decode(value + pad)
+    raw = base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+    if base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii") != value:
+        raise SamlError("signature", f"the SET's {what} is not base64url")
+    return raw
 
 
 def verify_compact_jws(token: str, keys: list[dict]) -> dict:
@@ -36,6 +40,9 @@ def verify_compact_jws(token: str, keys: list[dict]) -> dict:
     if len(parts) != 3:
         raise SamlError("signature", "the SET is not a compact JWS")
     header_b, payload_b, sig_b = parts
+    if (len(header_b) > jose.MAX_HEADER_SEGMENT or len(payload_b) > jose.MAX_PAYLOAD_SEGMENT
+            or len(sig_b) > jose.MAX_SIGNATURE_SEGMENT):
+        raise SamlError("signature", "the SET is larger than this receiver accepts")
     try:
         header = json.loads(_b64url(header_b, "header").decode("utf-8"))
         payload = json.loads(_b64url(payload_b, "payload").decode("utf-8"))

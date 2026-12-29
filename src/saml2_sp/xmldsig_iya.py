@@ -64,7 +64,7 @@ def _apply_transforms(el: etree._Element, signature: etree._Element, transform_e
             data = None
         assert node is not None
         if alg == ENVELOPED:
-            copied = etree.fromstring(etree.tostring(node))
+            copied = etree.fromstring(etree.tostring(node, with_tail=False))
             for sig in children(copied, NS["ds"], "Signature"):
                 # The enveloped transform removes the Signature that contains this Reference.
                 value = "".join(children(sig, NS["ds"], "SignatureValue")[0].itertext()) if children(sig, NS["ds"], "SignatureValue") else ""
@@ -75,7 +75,9 @@ def _apply_transforms(el: etree._Element, signature: etree._Element, transform_e
             node = copied
             continue
         if alg in CANONICALIZATIONS:
-            data = c14n(node, alg, inclusive_prefixes(transform))
+            # The Reference is always a same-document "#id", whose comments are omitted before any
+            # transform (XMLDSig section 4.4.3.3), so #WithComments keeps none: as signxml does.
+            data = c14n(node, alg.replace("#WithComments", ""), inclusive_prefixes(transform))
             node = None
             if index == len(transform_els) - 1:
                 return data
@@ -120,7 +122,7 @@ def verify(el: etree._Element, certs: list, what: str, sig_alg: str, digest_name
         raise SamlError("signature", f"{what}'s signature does not verify against the identity provider's certificate: the signature value is not base64") from err
     if not any(verify_xml_signature(cert, sig_alg, signed_bytes, sig_bytes) for cert in certs):
         raise SamlError("signature", f"{what}'s signature does not verify against the identity provider's certificate: the signature does not verify")
-    copied = etree.fromstring(etree.tostring(el))
+    copied = etree.fromstring(etree.tostring(el, with_tail=False))
     for sig in list(children(copied, NS["ds"], "Signature")):
         copied.remove(sig)
     return copied
