@@ -13,9 +13,16 @@ from saml2_sp.errors import SamlError
 from saml2_sp.ssf.events import DEFAULT_ENDING_EVENTS, DEFAULT_EVENTS_REQUESTED, EVENT, subject_of
 from saml2_sp.ssf.jws import verify_compact_jws
 from saml2_sp.ssf.session_index import MemorySessionIndex, tracked_from
+from saml2_sp.token_cache import CacheContentionError, KeyUnavailableError
 
 POLL_METHOD = "urn:ietf:rfc:8936"
 MAX_SUBJECT_CALLS = 1000
+
+
+class _ForgetPending(Exception):
+    """A session an event ends could not be taken out of the index (contention, or a key this
+    process does not hold): the SET is neither acknowledged nor refused, so the transmitter
+    delivers it again and the session is ended then."""
 
 
 class _Log:
@@ -290,6 +297,8 @@ class SignalsReceiver:
             try:
                 self._handle(jti, token)
                 self._ack.append(jti)
+            except _ForgetPending as err:
+                self._log.warn(f"ssf: SET {jti} is left to be delivered again: {err}")
             except Exception as err:
                 description = str(err)
                 self._log.warn(f"ssf: SET {jti} refused: {description}")
@@ -338,7 +347,10 @@ class SignalsReceiver:
                     event.ended = False
                 if event.ended:
                     for local_id in sessions:
-                        self._forget(local_id)
+                        try:
+                            self._forget(local_id)
+                        except (CacheContentionError, KeyUnavailableError) as err:
+                            raise _ForgetPending(f"a session it ends could not be removed ({type(err).__name__})") from err
             for handler in [*(self._handlers.get(event_type) or []), *(self._handlers.get("*") or [])]:
                 try:
                     handler(event)

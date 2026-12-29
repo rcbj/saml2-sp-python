@@ -600,17 +600,60 @@ def test_the_bound_drops_an_ended_session_before_the_oldest():
 
 
 def test_a_rolling_upgrade_over_a_shared_replay_cache_still_refuses_a_replay():
-    from saml2_sp.replay import check_and_record, legacy_replay_key
+    from saml2_sp.replay import check_and_record
+
+    class _WithSeen(MemoryReplayCache):
+        def seen(self, key):  # a cache that can also be read without recording
+            return False
 
     until = datetime.now(timezone.utc) + timedelta(minutes=5)
-    shared = MemoryReplayCache()
+    shared = _WithSeen()
     assert shared.check_and_record("https://idp.example _old", until) is False  # an older node
     assert check_and_record(shared, "https://idp.example", "_old", until) is True
     assert check_and_record(shared, "https://idp.example", "_old", until, legacy_replay_keys=False) is False
     assert check_and_record(shared, "https://idp.example", "_new", until) is False
-    assert not shared.seen(legacy_replay_key("https://idp.example", "_new")), "the legacy key is only read"
-    assert shared.seen(replay_key("https://idp.example", "_new"))
+    assert shared.check_and_record("https://idp.example _new", until) is True, "an older node refuses it too"
     assert check_and_record(shared, "https://idp.example", "_new", until) is True
+
+
+def test_an_older_node_and_a_newer_one_racing_on_an_app_replay_cache_accept_once():
+    import threading as _threading
+
+    from saml2_sp.replay import check_and_record
+
+    class _AppCache:  # an application's own cache: check_and_record only, no seen()
+        def __init__(self):
+            self.keys = set()
+            self.lock = _threading.Lock()
+
+        def check_and_record(self, key, expires_at):
+            with self.lock:
+                if key in self.keys:
+                    return True
+                self.keys.add(key)
+                return False
+
+    until = datetime.now(timezone.utc) + timedelta(minutes=5)
+    for round_number in range(200):
+        cache = _AppCache()
+        barrier = _threading.Barrier(2)
+        results = {}
+        assertion = f"_r{round_number}"
+
+        def older():
+            barrier.wait()
+            results["older"] = cache.check_and_record(f"https://idp.example {assertion}", until)
+
+        def newer():
+            barrier.wait()
+            results["newer"] = check_and_record(cache, "https://idp.example", assertion, until)
+
+        threads = [_threading.Thread(target=older), _threading.Thread(target=newer)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert sorted(results.values()) == [False, True], results
 
 
 def test_take_gives_up_after_a_small_bound():
@@ -637,3 +680,45 @@ def test_an_account_wide_event_naming_one_session_ends_every_session_of_the_user
     put_set(stub, EVENT[event], {"format": "complex", "user": _alice(stub), "session": {"format": "opaque", "id": "IDP-A1"}})
     receiver.poll_once()
     assert ended == [["alice-1", "alice-2"]] and _left(there) == {"bob-1"}
+
+
+# -- the third review -------------------------------------------------------------------------
+
+
+def _names_of(entry):
+    return [("sub", entry.get("p"))]
+
+
+def test_an_index_record_is_read_once_so_what_is_judged_is_what_is_used():
+    class _Counting(token_cache.MemoryRecordStore):
+        reads = {}
+
+        def get(self, slot):
+            type(self).reads[slot] = type(self).reads.get(slot, 0) + 1
+            return super().get(slot)
+
+    store = _Counting()
+    cache = token_cache.SealedCache(store, key_provider=token_cache.StaticCacheKeyProvider({"k1": KEY_1}, "k1", INDEX),
+                                    namespace="t", index=_names_of)
+    cache.set("s", {"p": "x"})
+    islot = token_cache.index_slot(cache._provider, "sub", "x")
+    _Counting.reads.clear()
+    cache.slots_for("sub", "x")
+    assert _Counting.reads.get(islot) == 1
+
+
+def test_removing_an_entry_whose_listing_is_under_an_unknown_key_succeeds():
+    store = token_cache.MemoryRecordStore()
+    old = token_cache.StaticCacheKeyProvider({"k1": KEY_1}, "k1", INDEX)
+    both = token_cache.StaticCacheKeyProvider({"k1": KEY_1, "k2": KEY_2}, "k2", INDEX)
+    new = token_cache.StaticCacheKeyProvider({"k2": KEY_2}, "k2", INDEX)
+    a = token_cache.SealedCache(store, key_provider=old, namespace="t", index=_names_of)
+    a.set("s", {"p": "x"})  # the entry and its listing under k1
+    b = token_cache.SealedCache(store, key_provider=both, namespace="t", index=_names_of)
+    _entry, version = b.read("s", touch=False)
+    assert b.replace("s", version, {"p": "x", "n": 1})  # the entry now under k2, its listing still k1
+    c = token_cache.SealedCache(store, key_provider=new, namespace="t", index=_names_of)
+    c.delete("s")  # a sign-out during the rotation
+    assert store.get(c.slot("s")) is None
+    with pytest.raises(token_cache.KeyUnavailableError):
+        c.set("t", {"p": "x"})  # an add still refuses

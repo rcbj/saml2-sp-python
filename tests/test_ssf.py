@@ -317,3 +317,34 @@ def _quiet():
 
 def test_unused_serialization_import():
     assert serialization.Encoding.PEM
+
+
+def test_a_session_that_could_not_be_removed_leaves_the_set_to_be_delivered_again(stub):
+    from saml2_sp.token_cache import CacheContentionError
+
+    ended = []
+    receiver = SignalsReceiver(transmitter=stub.url, on_end_sessions=lambda ids, event=None: ended.append(list(ids)),
+                               log=_quiet())
+    receiver.start()
+    receiver.stop()
+    receiver.track("L-f1", login("fay", "IDP-F1"))
+    real = receiver._index.take
+    calls = []
+
+    def contended(local_id):
+        calls.append(local_id)
+        if len(calls) == 1:
+            raise CacheContentionError("contended")
+        return real(local_id)
+
+    receiver._index.take = contended
+    jti = put_set(stub, EVENT["session_revoked"], {"format": "complex", "user": {"format": "iss_sub", "iss": stub.url, "sub": "urn:uuid:fay"}, "session": {"format": "opaque", "id": "IDP-F1"}})
+    receiver.poll_once()
+    receiver.poll_once()
+    assert jti not in stub.errs, "not refused"
+    assert jti not in stub.acked and jti in stub.queue, "delivered again"
+    receiver.poll_once()  # the second delivery ends the session
+    receiver.poll_once()
+    assert jti in stub.acked and jti not in stub.errs
+    assert ended == [["L-f1"], ["L-f1"]]
+    assert calls == ["L-f1", "L-f1"]
