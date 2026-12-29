@@ -16,6 +16,12 @@ Key management, by the decryption key's type:
 Content: AES-128/192/256-GCM; AES-128/192/256-CBC only when ``allow_cbc`` (``allowCbcEncryption``)
 is on, with XML Encryption's padding (only the last octet, 1 to 16, is read).
 
+Providers (providers.XML_KEY_MANAGEMENT, providers.XML_CONTENT): RSA-OAEP key transport and every
+content cipher are python-xmlsec's (xmlenc_standard); ECDH-ES with ConcatKDF and ML-KEM with HKDF are
+this module's own code, because python-xmlsec cannot read the originator's ECKeyValue and xmlsec1
+has no ML-KEM. Everything above them (what is accepted, the key fitting the method, the one error)
+is this module's policy.
+
 Every cryptographic failure (wrong key, altered key or content, tag, padding, a content key of the
 wrong length, text that is not UTF-8) raises the same SamlError: DECRYPT_FAILED. A structural
 refusal (an algorithm not accepted, CBC not allowed, a missing part) names what it refused.
@@ -28,14 +34,13 @@ import binascii
 import re
 
 from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric import ec, padding
-from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.kdf.concatkdf import ConcatKDFHash
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.hazmat.primitives.keywrap import aes_key_unwrap
 from lxml import etree
 
+from saml2_sp import xmlenc_standard
 from saml2_sp.errors import SamlError
 from saml2_sp.spkeys import DecryptionKey, decryption_key_of
 from saml2_sp.xml import NS, attr, child, descendants, text
@@ -152,10 +157,13 @@ def _oaep(method, alg: str, encrypted_key, key: DecryptionKey) -> bytes:
             mgf = MGFS.get(mgf_uri)
             if not mgf:
                 _refuse(f"the OAEP mask generation function {mgf_uri} is not supported")
-    ciphertext = _cipher_value(encrypted_key)
+    _cipher_value(encrypted_key)
+    if method is not None and child(method, NS["xenc"], "OAEPparams") is not None:
+        # No OAEP label is accepted: an OAEPparams element is refused (before python-xmlsec, it was
+        # ignored, and a message that used a label failed to decrypt).
+        raise _Failed()
     try:
-        return key.key.decrypt(ciphertext, padding.OAEP(mgf=padding.MGF1(algorithm=_HASH[mgf]()),
-                                                       algorithm=_HASH[digest](), label=None))
+        return xmlenc_standard.unwrap_rsa(encrypted_key, key.key)
     except Exception:
         raise _Failed() from None
 
@@ -254,22 +262,14 @@ def _content_key(encrypted_key, key: DecryptionKey, cipher_uri: str, cipher_leng
     return b""
 
 
-def _decrypt_content(blob: bytes, content_key: bytes, gcm: bool) -> bytes:
+def _decrypt_content(data, blob: bytes, content_key: bytes, gcm: bool) -> bytes:
+    """The content, by python-xmlsec (providers.XML_CONTENT). The length checks are ours."""
+    if gcm and len(blob) < 12 + 16:
+        raise _Failed()
+    if not gcm and (len(blob) < 32 or len(blob) % 16):
+        raise _Failed()
     try:
-        if gcm:
-            if len(blob) < 12 + 16:
-                raise _Failed()
-            return AESGCM(content_key).decrypt(blob[:12], blob[12:], None)
-        if len(blob) < 32 or len(blob) % 16:
-            raise _Failed()
-        decryptor = Cipher(algorithms.AES(content_key), modes.CBC(blob[:16])).decryptor()
-        plain = decryptor.update(blob[16:]) + decryptor.finalize()
-        pad = plain[-1]
-        if pad < 1 or pad > 16:
-            raise _Failed()
-        return plain[:-pad]
-    except _Failed:
-        raise
+        return xmlenc_standard.decrypt_content(data, content_key)
     except Exception:
         raise _Failed() from None
 
@@ -303,6 +303,6 @@ def decrypt_element(encrypted: etree._Element, key, allow_cbc: bool = False) -> 
         content_key = _content_key(encrypted_keys[0], key, alg, length)
         if len(content_key) != length:
             raise _Failed()
-        return _decrypt_content(_b64(text(cipher_value)), content_key, gcm).decode("utf-8")
+        return _decrypt_content(data, _b64(text(cipher_value)), content_key, gcm).decode("utf-8")
     except (_Failed, UnicodeDecodeError):
         raise SamlError("decryption", DECRYPT_FAILED) from None
