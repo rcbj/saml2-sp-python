@@ -11,8 +11,11 @@ draft-ietf-jose-pq-composite-sigs-07 and -03 (both ECDSA encodings).
 XML Signature: rsa-sha256/384/512 and ecdsa-sha256/384 (RFC 9231), ml-dsa-44/65/87 and
 slh-dsa-sha2-128s (draft-eastlake-rfc9231bis-xmlsec-uris-11), pure with an empty context.
 
-ML-DSA, ECDSA, EdDSA and RSA are cryptography's; SLH-DSA is pqcrypto's, because
-cryptography has no SLH-DSA. Nothing here raises on a bad signature: a miss is False.
+This module is the list and the key policy for both providers (providers.py). Verifying the
+classic JWS algorithms is joserfc's (jose.py) and most XML Signature methods signxml's
+(xmldsig_standard.py); what stays here is the iya side: the AKP algorithms (ML-DSA is
+cryptography's, SLH-DSA pqcrypto's, the composites built on both), the SLH-DSA XML method, and the
+HTTP-Redirect query signature. Nothing here raises on a bad signature: a miss is False.
 """
 
 from __future__ import annotations
@@ -155,8 +158,10 @@ def key_fits(jwk: dict, alg: str) -> bool:
     return True
 
 
-def jws_key(jwk: dict, alg: str) -> JwsKey:
-    """The verifier for alg with this JWK. ValueError when the key cannot be read or does not fit alg."""
+def check_jwk(jwk: dict, alg: str) -> None:
+    """The policy every JWS key meets, whichever provider then verifies with it. ValueError when the
+    key does not fit alg (RFC 8725 section 3.1), is RSA under 2048 bits or with an exponent that is
+    below 3 or even, or has members of the wrong length."""
     if not key_fits(jwk, alg):
         raise ValueError(f"the {jwk.get('kty') if isinstance(jwk, dict) else ''} key does not fit {alg}")
     kty = JWS_ALGS[alg]
@@ -166,32 +171,27 @@ def jws_key(jwk: dict, alg: str) -> JwsKey:
             raise ValueError(f"the RSA key has {n.bit_length()} bits, under {MIN_RSA_BITS}")
         if e < 3 or e % 2 == 0:
             raise ValueError("the RSA exponent is below 3 or even")
-        key = rsa.RSAPublicNumbers(e, n).public_key()
-        digest = _SHA["sha" + alg[2:]]
-        size = (n.bit_length() + 7) // 8
-        if alg.startswith("PS"):
-            def check(data, signature):
-                pss = padding.PSS(mgf=padding.MGF1(digest()), salt_length=digest.digest_size)
-                return len(signature) == size and _call(key.verify, signature, data, pss, digest())
-        else:
-            def check(data, signature):
-                return len(signature) == size and _call(key.verify, signature, data, padding.PKCS1v15(), digest())
-        return JwsKey(alg, check)
-    if kty == "EC":
-        crv, hash_name = _ECDSA[alg]
-        curve, size = _EC[crv]
+    elif kty == "EC":
+        crv = _ECDSA[alg][0]
+        size = _EC[crv][1]
         x, y = _b64u(jwk.get("x")), _b64u(jwk.get("y"))
         if len(x) != size or len(y) != size:
             raise ValueError(f"the {crv} key's coordinates are not {size} octets")
-        key = ec.EllipticCurvePublicKey.from_encoded_point(curve(), b"\x04" + x + y)
-        return JwsKey(alg, lambda data, signature: _ecdsa_raw(key, hash_name, size, data, signature))
-    if kty == "OKP":
-        cls, key_size, sig_size = _OKP[jwk["crv"]]
-        raw = _b64u(jwk.get("x"))
-        if len(raw) != key_size:
+    elif kty == "OKP":
+        _cls, key_size, _sig_size = _OKP[jwk["crv"]]
+        if len(_b64u(jwk.get("x"))) != key_size:
             raise ValueError(f"the {jwk['crv']} key is not {key_size} octets")
-        key = cls.from_public_bytes(raw)
-        return JwsKey(alg, lambda data, signature: len(signature) == sig_size and _call(key.verify, signature, data))
+        # A point that is not on the curve is refused here, as it was before joserfc read the key.
+        _cls.from_public_bytes(_b64u(jwk.get("x")))
+
+
+def jws_key(jwk: dict, alg: str) -> JwsKey:
+    """The verifier for an AKP algorithm (ML-DSA, SLH-DSA, composite) with this JWK: the iya side of
+    the JOSE provider (providers.JWS), registered into joserfc by jose.py. ValueError when the key
+    cannot be read or does not fit alg. RSA, EC and OKP keys are joserfc's (jose.import_key)."""
+    check_jwk(jwk, alg)
+    if JWS_ALGS[alg] != "AKP":
+        raise ValueError(f"{alg} is verified by joserfc, not here")
     pub = _b64u(jwk.get("pub"))
     if alg in _MLDSA:
         cls, key_size, sig_size = _MLDSA[alg]
@@ -356,36 +356,48 @@ def xml_signature_name(method: str) -> str:
     return method.rsplit("#", 1)[-1]
 
 
+def xml_key_fits(cert: x509.Certificate, method: str) -> bool:
+    """True when the certificate's key is of the type and size the SignatureMethod needs: RSA of 2048
+    bits or more, EC on P-256/384/521, or that exact ML-DSA or SLH-DSA key with no parameters."""
+    spec = XML_SIGNATURE_METHODS.get(method) or XML_SIGNING_ONLY_METHODS.get(method)
+    if spec is None:
+        return False
+    kind = spec[0]
+    try:
+        if kind == "rsa":
+            key = cert.public_key()
+            return isinstance(key, rsa.RSAPublicKey) and key.key_size >= MIN_RSA_BITS
+        if kind == "ecdsa":
+            key = cert.public_key()
+            return isinstance(key, ec.EllipticCurvePublicKey) and type(key.curve) in _XML_EC_CURVES
+        oid, _raw, no_parameters = certificate_spki(cert)
+        return oid == _PQ_OIDS[kind] and no_parameters
+    except Exception:
+        return False
+
+
 def verify_xml_signature(cert: x509.Certificate, method: str, data: bytes, signature: bytes) -> bool:
-    """Verify an XML SignatureValue over the canonical SignedInfo octets with the certificate's key.
+    """Verify a SignatureValue over octets with the certificate's key: the HTTP-Redirect query
+    signature (which no XML Signature library handles: the octets are the query string) and the
+    iya side of the XML Signature provider (xmldsig_iya).
 
     RSA PKCS#1 v1.5 (2048 bits or more); ECDSA on P-256 or stronger, raw r || s (DER accepted);
     ML-DSA and SLH-DSA pure with an empty context. False for any other method or a key that does
     not fit the method.
     """
-    spec = XML_SIGNATURE_METHODS.get(method) or XML_SIGNING_ONLY_METHODS.get(method)
-    if spec is None:
+    if not xml_key_fits(cert, method):
         return False
-    kind, hash_name = spec
+    kind, hash_name = XML_SIGNATURE_METHODS.get(method) or XML_SIGNING_ONLY_METHODS[method]
     try:
         if kind == "rsa":
-            key = cert.public_key()
-            if not isinstance(key, rsa.RSAPublicKey) or key.key_size < MIN_RSA_BITS:
-                return False
-            return _call(key.verify, signature, data, padding.PKCS1v15(), _SHA[hash_name]())
+            return _call(cert.public_key().verify, signature, data, padding.PKCS1v15(), _SHA[hash_name]())
         if kind == "ecdsa":
             key = cert.public_key()
-            if not isinstance(key, ec.EllipticCurvePublicKey):
-                return False
-            size = _XML_EC_CURVES.get(type(key.curve))
-            if size is None:
-                return False
+            size = _XML_EC_CURVES[type(key.curve)]
             if len(signature) == 2 * size and _ecdsa_raw(key, hash_name, size, data, signature):
                 return True
             return _ecdsa_der(key, hash_name, data, signature)
-        oid, raw, no_parameters = certificate_spki(cert)
-        if oid != _PQ_OIDS[kind] or not no_parameters:
-            return False
+        _oid, raw, _absent = certificate_spki(cert)
         if kind in _MLDSA:
             cls, key_size, sig_size = _MLDSA[kind]
             if len(raw) != key_size or len(signature) != sig_size:

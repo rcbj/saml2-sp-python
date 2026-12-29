@@ -4,11 +4,24 @@ title: Signature and encryption algorithms
 
 # Signature and encryption algorithms
 
+## Providers
+
+Who implements each algorithm is one table, `src/saml2_sp/providers.py`. A row is `standard`, a maintained library, or `iya`, this library's own code, kept only where no released library version supports the algorithm yet. Both sit behind the same functions, under the same policy (the algorithm lists, the key checks, the refusals and every error message on this page), so moving a row is a one-line change once its library ships it. `tests/test_providers.py` lists every `iya` row with the release expected to add it, and fails when a library gains one.
+
+| What | `standard` | `iya` (why) |
+|---|---|---|
+| JWS on Security Event Tokens | [joserfc](https://github.com/authlib/joserfc) 1.8.0 or later (BSD-3-Clause) parses every token, checks its header and `crit`, and holds the allow-list (a registry allowing exactly the one algorithm): `RS*`, `PS*`, `ES256`/`ES384`/`ES512`, `ES256K`, `EdDSA`, `Ed25519` | `ML-DSA-*`, `SLH-DSA-*` and the seven composites: joserfc has no post-quantum algorithm and no `AKP` key type. They are registered into joserfc once, at import, so the same parsing runs in front of them |
+| XML Signature (verify and sign) | [signxml](https://github.com/XML-Security/signxml) 5.6.1 or later (Apache-2.0): `rsa-sha256/384/512`, `ecdsa-sha256/384/512` (raw `r \|\| s`), `ml-dsa-44/65/87`. Only the subtree signxml reports it verified is read | `slh-dsa-sha2-128s`, `slh-dsa-shake-128s`: signxml has no SLH-DSA method and cannot be extended |
+| XML Encryption key management | [python-xmlsec](https://github.com/xmlsec/python-xmlsec) 1.3.18 or later (MIT; xmlsec1 1.3.13 in its wheels): `rsa-oaep-mgf1p`, `xmlenc11#rsa-oaep` | ECDH-ES with ConcatKDF and AES Key Wrap: python-xmlsec cannot enable xmlsec1's KeyValue key data, so the originator's `dsig11:ECKeyValue` is not read. ML-KEM with HKDF: xmlsec1 has no ML-KEM |
+| XML Encryption content | python-xmlsec: AES-GCM and AES-CBC, whichever key management produced the key | — |
+
+The HTTP-Redirect query signature is over the query string, not XML, so no XML Signature library handles it; it is verified with `cryptography` directly (`sigalgs.verify_xml_signature`).
+
 ## Signature algorithms
 
 ### Verified
 
-`src/saml2_sp/sigalgs.py` verifies every signature iya-sts can put on what this library receives: the Security Event Tokens the Shared Signals receiver polls (`ssf/jws.py`, `verify_compact_jws`) and the XML Signature on a Response, an Assertion and an ArtifactResponse (`signature.py`, `verify_signed`). The algorithm is taken from the library's own list and must fit the key; it is never taken from the token alone.
+This library verifies every signature iya-sts can put on what this library receives (`src/saml2_sp/sigalgs.py` holds the list and the key rules; [Providers](#providers) says which library checks each): the Security Event Tokens the Shared Signals receiver polls (`ssf/jws.py`, `verify_compact_jws`) and the XML Signature on a Response, an Assertion and an ArtifactResponse (`signature.py`, `verify_signed`). The algorithm is taken from the library's own list and must fit the key; it is never taken from the token alone.
 
 | Algorithm | Kind | Verified on | Notes |
 |---|---|---|---|
@@ -53,7 +66,7 @@ title: Signature and encryption algorithms
 - **Refused.** An unsigned SET, `alg` `none`, `HS256`/`HS384`/`HS512`, any name not in the table (including `Ed448`, `ESP256`, `ESP384`, `ESP512`), a `crit` header, and every SHA-1 XML method (`rsa-sha1`, `ecdsa-sha1`).
 - **Canonicalization.** A Reference that lists no canonicalization Transform is canonicalized with inclusive Canonical XML 1.0, as XMLDSig section 4.4.3.2 says.
 - **rcbj/iya-sts#2692.** iya-sts's ECDSA XML signatures list only the `enveloped-signature` Transform and omit exclusive c14n. Until #2692 is fixed, an ECDSA-signed assertion from iya-sts fails its digest once it is nested in a Response, because inclusive c14n then carries the Response's namespace declarations. An ECDSA-signed Response, which is the document root, verifies. This library follows XML Signature and does not work around it.
-- **Runtime.** Python 3.11 or later (the Docker images use 3.15). RSA, ECDSA, EdDSA and ML-DSA are `cryptography` 50.0.2 or later (Apache-2.0 or BSD-3-Clause). SLH-DSA is `pqcrypto` 1.0.0 or later (Apache-2.0), because `cryptography` has no SLH-DSA. XML is `lxml` 6.1.3 or later (BSD-3-Clause).
+- **Runtime.** Python 3.11 or later (the Docker images use 3.15). The libraries are named under [Providers](#providers). Under the `iya` rows, ML-DSA and the composites' halves are `cryptography` 50.0.2 or later (Apache-2.0 or BSD-3-Clause), and SLH-DSA is `pqcrypto` 1.0.0 or later (Apache-2.0), because `cryptography` has no SLH-DSA. XML is `lxml` 6.1.3 or later (BSD-3-Clause).
 - **Interop.** `tests/test_signature_algorithms.py` runs every vector in `tests/fixtures/sig-interop` (made by iya-sts's signer) through `verify_compact_jws` and `verify_signed`: every valid one verifies and every altered one is refused. `test_every_listed_jws_algorithm_has_a_passing_case` and `test_every_listed_xml_method_has_a_passing_vector` fail if an allowed algorithm has nothing that verifies.
 
 ### Signed by the library
@@ -100,6 +113,6 @@ Every cryptographic failure (a wrong key, an altered key or ciphertext, a GCM ta
 
 **Making the keys.** `saml2-sp generate-keys --alg <alg>` makes the signing key and its self-signed certificate (`rsa`, `ec-p256`, `ec-p384`, `ec-p521`, `ml-dsa-44`, `ml-dsa-65`, `ml-dsa-87`, `slh-dsa-sha2-128s`, `slh-dsa-shake-128s`). `saml2-sp generate-encryption-keys --config saml.json --alg ml-kem-768` makes the decryption key (`ml-kem-512`, `ml-kem-768`, `ml-kem-1024`, `rsa`, `ec-p256`, `ec-p384`, `ec-p521`) and a certificate for it (keyUsage `keyEncipherment`) issued and signed by the signing certificate's key, written where `encryptionKey` and `encryptionCertificate` point. The ML-KEM key is written as RFC 9935 PKCS#8 (seed only). OpenSSL 3.5 makes the same pair (an ML-KEM key cannot sign a request, so the certificate is made from its public key): `openssl genpkey -algorithm ML-KEM-768 -out enc.key`, `openssl pkey -in enc.key -pubout -out enc.pub`, then `openssl x509 -new -subj "/CN=sp encryption" -force_pubkey enc.pub -CA sp.crt -CAkey sp.key -days 1095 -extfile ext.cnf -out enc.crt` with `ext.cnf` holding `keyUsage=critical,keyEncipherment` (OpenSSL's seed-and-expanded PKCS#8 is read too).
 
-**Runtime:** RSA-OAEP, ECDH, AES-GCM, AES-CBC, AES Key Wrap, ConcatKDF, HKDF and ML-KEM-768/1024 are the `cryptography` package's (50 or later); ML-KEM-512 decapsulation is `pqcrypto`'s, from the expanded key `pqkem.mlkem_expand` derives from the 64-octet seed (FIPS 203, checked against the certificate's public key). TLS (metadata URL, artifact resolution, Shared Signals) is the platform's: Python's `ssl` module over OpenSSL.
+**Runtime:** RSA-OAEP key transport and AES-GCM/AES-CBC are python-xmlsec's ([Providers](#providers)); ECDH, AES Key Wrap, ConcatKDF, HKDF and ML-KEM-768/1024 are the `cryptography` package's (50 or later); ML-KEM-512 decapsulation is `pqcrypto`'s, from the expanded key `pqkem.mlkem_expand` derives from the 64-octet seed (FIPS 203, checked against the certificate's public key). TLS (metadata URL, artifact resolution, Shared Signals) is the platform's: Python's `ssl` module over OpenSSL.
 
 **Other cryptography:** request and `ArtifactResolve` IDs are 20 random bytes (`os.urandom`); the artifact's `SourceID` is checked as SHA-1 of the IdP's entityID (SAML Bindings §3.6.4, an identifier, not a signature); the replay cache keys assertions by their `ID` (`replay.py`).

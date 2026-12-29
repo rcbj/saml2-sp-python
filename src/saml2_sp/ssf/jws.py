@@ -2,8 +2,11 @@
 # SPDX-License-Identifier: MIT
 """Verifying a Security Event Token (a compact JWS) against the transmitter's published keys.
 
-Every algorithm sigalgs verifies: RSA, ECDSA (with ES256K), EdDSA on Ed25519 and Ed448, ML-DSA,
+Every algorithm sigalgs lists: RSA, ECDSA (with ES256K), EdDSA on Ed25519 and Ed448, ML-DSA,
 SLH-DSA and composite ML-DSA. The key must fit the algorithm (kty, crv, and alg for AKP keys).
+This module is the policy: which algorithms, which keys (by kid, from the JWKS only), and every
+refusal and its message. The signature is checked by the JOSE provider (jose.py: joserfc, with
+the post-quantum algorithms registered into it; providers.JWS says which side has each).
 """
 
 from __future__ import annotations
@@ -12,8 +15,9 @@ import base64
 import json
 import re
 
+from saml2_sp import jose
 from saml2_sp.errors import SamlError
-from saml2_sp.sigalgs import JWS_ALGS, jws_key, key_fits
+from saml2_sp.sigalgs import JWS_ALGS, key_fits
 
 ALGS = {alg: {"kty": kty} for alg, kty in JWS_ALGS.items()}
 SUPPORTED_JWS_ALGS = list(ALGS)
@@ -58,13 +62,12 @@ def verify_compact_jws(token: str, keys: list[dict]) -> dict:
     if not candidates:
         which = f" with kid {kid}" if kid else ""
         raise SamlError("signature", f"the transmitter publishes no {kty} signing key{which} for {alg}")
-    data = f"{header_b}.{payload_b}".encode("ascii")
-    signature = _b64url(sig_b, "signature")
+    _b64url(sig_b, "signature")
     for jwk in candidates:
         try:
-            verifier = jws_key(jwk, alg)
+            key = jose.import_key(jwk, alg)
         except Exception as err:
             raise SamlError("signature", f"the transmitter's key {jwk.get('kid') or ''} cannot be read: {err}") from err
-        if verifier.verify(data, signature):
+        if jose.verify_compact(token, key, alg):
             return {"header": header, "payload": payload}
     raise SamlError("signature", "the SET's signature does not verify against the transmitter's keys")
