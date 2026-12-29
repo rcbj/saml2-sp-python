@@ -126,6 +126,11 @@ class MemorySessionIndex:
                 return _session(body.get("entry") or {})
         raise CacheContentionError("the session kept changing while it was being taken")
 
+    def peek(self, local_id: str):
+        """A copy of the tracked session, or None. Expiry is not checked, and nothing is removed."""
+        body, _version = self._cache._read_slot(self._cache.slot(local_id))
+        return None if body is None else _session(body.get("entry") or {})
+
     def contains(self, local_id: str | None) -> bool:
         """Whether ``local_id`` is tracked and has not expired. Does not remove a live one."""
         if local_id is None:
