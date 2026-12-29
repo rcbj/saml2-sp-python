@@ -8,7 +8,7 @@ import logging
 import threading
 from datetime import datetime, timezone
 
-from saml2_sp.token_cache import MemoryRecordStore, RandomCacheKeyProvider, SealedCache
+from saml2_sp.token_cache import MemoryRecordStore, SealedCache, warn_once
 
 DEFAULT_SUBJECT_ATTRIBUTE = "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier"
 MAIL_ATTRIBUTES = [
@@ -44,12 +44,16 @@ class MemorySessionIndex:
 
     store: a record store (get/set/delete, optionally compare_and_set) that several processes
     share, so a Shared Signals event received by one removes the session for all; give it a
-    cache_key_provider, or its entries stay unencrypted (one warning).
+    cache_key_provider, or its entries stay unencrypted (one warning per
+    process). Indexes built over the same MemoryRecordStore object share its random key, so they open each other's entries.
     absolute_lifetime_ms (default 30 days) and idle_timeout_ms (default 0: off) are checked at
     every read, beside the session's own expires_at; 0 turns one off. The idle
     timeout is off by default because the receiver's lookups are not a use: an entry the
     application never reads would otherwise expire, and a later revocation could not find it. contains() is a use.
-    max_entries bounds the built-in store at the insert: expired sessions go first, then the oldest.
+    The absolute lifetime also ends the entry of a session that has no end of its own (no
+    SessionNotOnOrAfter): after 30 days it is dropped, and a later event no longer finds it.
+    max_entries bounds the built-in store at the insert: the oldest entry goes, found in constant
+    time from the store's creation order (nothing is decrypted to find it).
 
     Thread-safe: every write is a compare-and-set.
     """
@@ -59,9 +63,10 @@ class MemorySessionIndex:
         if store is None:
             store = MemoryRecordStore()
         if cache_key_provider is None and isinstance(store, MemoryRecordStore):
-            cache_key_provider = RandomCacheKeyProvider()
+            cache_key_provider = store.key_provider()
         elif cache_key_provider is None:
-            _log.warning("saml2_sp: the session index store you supplied keeps sessions unencrypted; "
+            warn_once(_log, "saml2_sp.session_index.unencrypted",
+                         "saml2_sp: the session index store you supplied keeps sessions unencrypted; "
                          "pass cache_key_provider= to seal them")
         self._cache = SealedCache(store, key_provider=cache_key_provider, namespace=namespace,
                                   idle_timeout_ms=0 if idle_timeout_ms is None else idle_timeout_ms,
@@ -92,25 +97,18 @@ class MemorySessionIndex:
             self._cache.set(session["local_id"], stored, expires_at=expires_at)
 
     def _make_room(self, local_id: str) -> None:
+        """Constant work per insert: the oldest entries go, by the store's creation order."""
         store = self._cache.store
         if not isinstance(store, MemoryRecordStore) or len(self._cache) < self._max:
             return
-        if self._cache.get(local_id) is not None:
-            return
-        entries = [slot for slot in store.slots() if not slot.startswith("i.")]
-        for slot in entries:
-            self._cache._checked(slot, touch=False)
+        if store.get(self._cache.slot(local_id)) is not None:
+            return  # a replacement takes no more room
         while len(self._cache) >= self._max:
-            oldest = None
-            for slot in store.slots():
-                if slot.startswith("i."):
-                    continue
-                body, _version = self._cache._read_slot(slot)
-                if body is not None and (oldest is None or body["created_at"] < oldest[0]):
-                    oldest = (body["created_at"], slot)
+            oldest = store.oldest_entry()
             if oldest is None:
                 break
-            self._cache.delete_slot(oldest[1])
+            if not self._cache.delete_slot(oldest):
+                store.delete(oldest)  # already gone or unreadable: make sure it leaves the order
 
     def remove(self, local_id: str) -> None:
         self._cache.delete(local_id)

@@ -41,23 +41,24 @@ RISC_EVENTS = tuple(value for value in EVENT.values() if value.startswith(RISC))
 DEFAULT_EVENTS_REQUESTED = (
     EVENT["session_revoked"], EVENT["credential_change"], EVENT["assurance_level_change"], EVENT["token_claims_change"],
     EVENT["account_disabled"], EVENT["account_enabled"], EVENT["account_purged"], EVENT["credential_compromise"],
-    EVENT["sessions_revoked"], EVENT["account_credential_change_required"], EVENT["identifier_changed"],
+    EVENT["sessions_revoked"], EVENT["account_credential_change_required"],
 )
 
 # The events that end the person's sessions: the receiver calls on_end_sessions and removes them
 # from the session index, through its store, so every process sharing it sees the removal.
-# identifier-changed ends them because they are indexed under the identifier that changed.
-# credential-change and token-claims-change do not: the service provider caches no token or claim
-# a new sign-in would replace, and the person stays signed in.
+# credential-change, token-claims-change and identifier-changed do not, so the defaults are the
+# ones earlier releases had: the service provider caches no token or claim a new sign-in would
+# replace, and the person stays signed in. Each is still handled when it is delivered.
 DEFAULT_ENDING_EVENTS = (
     EVENT["session_revoked"], EVENT["account_disabled"], EVENT["account_purged"], EVENT["credential_compromise"], EVENT["sessions_revoked"],
-    EVENT["identifier_changed"],
 )
 
 
-# The opt-in to end sessions on a credential or claims change as well:
-# SignalsReceiver(..., end_on=[*DEFAULT_ENDING_EVENTS, *CREDENTIAL_ENDING_EVENTS]).
-CREDENTIAL_ENDING_EVENTS = (EVENT["credential_change"], EVENT["token_claims_change"],)
+# The opt-in to end sessions on a credential, claims or identifier change as well:
+# SignalsReceiver(..., end_on=[*DEFAULT_ENDING_EVENTS, *OPTIONAL_ENDING_EVENTS],
+#                 events_requested=[*DEFAULT_EVENTS_REQUESTED, EVENT["identifier_changed"]]).
+# identifier-changed is not requested by default, so it must be requested to be delivered.
+OPTIONAL_ENDING_EVENTS = (EVENT["credential_change"], EVENT["token_claims_change"], EVENT["identifier_changed"],)
 
 
 def _simple(identifier: object, issuer: str) -> dict:

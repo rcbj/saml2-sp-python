@@ -18,13 +18,22 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from saml2_sp import CREDENTIAL_ENDING_EVENTS, DEFAULT_ENDING_EVENTS, EVENT, MemorySessionIndex, SignalsReceiver
+from saml2_sp import (
+    DEFAULT_ENDING_EVENTS,
+    DEFAULT_EVENTS_REQUESTED,
+    EVENT,
+    OPTIONAL_ENDING_EVENTS,
+    MemorySessionIndex,
+    SignalsReceiver,
+)
+from saml2_sp import token_cache
 from saml2_sp.replay import MemoryReplayCache, replay_key
 from saml2_sp.token_cache import (
     AAD_LABEL,
     CallbackCacheKeyProvider,
     MemoryRecordStore,
     RandomCacheKeyProvider,
+    SealedCache,
     StaticCacheKeyProvider,
     harden_process,
     redact,
@@ -111,7 +120,7 @@ def test_a_tampered_or_moved_envelope_is_no_session_and_is_deleted():
     assert not index.contains("L-1") and store.get(index.cache.slot("L-1")) is None
 
 
-def test_rotation_reads_by_kid_and_a_retired_key_is_no_session():
+def test_rotation_reads_by_kid_and_a_retired_key_is_a_miss_that_keeps_the_entry():
     store = MemoryRecordStore()
     MemorySessionIndex(store=store, cache_key_provider=_static()).add(_session("L-old"))
     rotated = MemorySessionIndex(store=store, cache_key_provider=StaticCacheKeyProvider({"k1": KEY_1, "k2": KEY_2}, "k2", INDEX))
@@ -120,6 +129,8 @@ def test_rotation_reads_by_kid_and_a_retired_key_is_no_session():
     assert store.get(rotated.cache.slot("L-new"))["kid"] == "k2"
     retired = MemorySessionIndex(store=store, cache_key_provider=StaticCacheKeyProvider({"k2": KEY_2}, "k2", INDEX))
     assert retired.contains("L-new") and not retired.contains("L-old")
+    assert store.get(rotated.cache.slot("L-old")) is not None, "an unknown kid is a miss, not a deletion"
+    assert rotated.contains("L-old"), "a process that still holds k1 reads it"
 
 
 def test_a_callback_provider_for_a_kms():
@@ -129,10 +140,12 @@ def test_a_callback_provider_for_a_kms():
     assert index.contains("L-1")
 
 
-def test_an_application_store_without_a_provider_is_unencrypted_with_one_warning(caplog):
+def test_an_application_store_without_a_provider_is_unencrypted_with_one_warning_per_process(caplog, monkeypatch):
+    monkeypatch.setattr(token_cache, "_warned", set())
     store = _JsonStore()
     with caplog.at_level(logging.WARNING):
         index = MemorySessionIndex(store=store)
+        MemorySessionIndex(store=_JsonStore())
     assert len([r for r in caplog.records if "cache_key_provider" in r.getMessage()]) == 1
     index.add(_session("L-1"))
     slot = index.cache.slot("L-1")
@@ -193,16 +206,29 @@ def test_take_returns_an_expired_session():
     assert index.take("L-1")["local_id"] == "L-1"
 
 
-def test_the_bound_drops_expired_then_oldest():
+def test_the_bound_drops_the_oldest():
     index = MemorySessionIndex(max_entries=3)
-    past = datetime.now(timezone.utc) - timedelta(seconds=1)
-    index.add(_session("a", expires_at=past))
-    index.add(_session("b"))
-    index.add(_session("c"))
-    index.add(_session("d"))
-    assert not index.contains("a") and index.contains("b")
+    for local_id in "abcd":
+        index.add(_session(local_id))
+    assert not index.contains("a") and {"b", "c", "d"} == {x for x in "bcd" if index.contains(x)}
+    index.add(_session("c"))  # a replacement takes no room
+    assert index.contains("b")
     index.add(_session("e"))
     assert not index.contains("b") and {"c", "d", "e"} == {x for x in "cde" if index.contains(x)}
+    assert len(index.cache) == 3
+
+
+def test_the_bound_decrypts_nothing_to_find_the_oldest():
+    index = MemorySessionIndex(max_entries=200)
+    for n in range(200):
+        index.add(_session(f"L-{n}", person=f"p{n}", sid=f"IDP-{n}"))
+    provider = index.cache._provider
+    opened = []
+    real = provider.by_id
+    provider.by_id = lambda kid: opened.append(kid) or real(kid)
+    index.add(_session("L-new", person="new", sid="IDP-new"))
+    assert len(opened) < 20, f"{len(opened)} decryptions for one insert"
+    assert not index.contains("L-0") and index.contains("L-new") and index.contains("L-1")
 
 
 # -- two processes over one store, Shared Signals ---------------------------------------------
@@ -249,7 +275,7 @@ def test_session_revoked_naming_a_session_removes_it_for_every_process(receiver_
 
 
 @pytest.mark.parametrize("event", ["session_revoked", "sessions_revoked", "account_disabled", "account_purged",
-                                   "credential_compromise", "identifier_changed"])
+                                   "credential_compromise"])
 def test_each_ending_event_removes_all_of_the_person_s_sessions_and_nothing_else(receiver_over_shared_store, event):
     stub, receiver, there, ended = receiver_over_shared_store
     _seed(there)
@@ -258,7 +284,8 @@ def test_each_ending_event_removes_all_of_the_person_s_sessions_and_nothing_else
     assert ended == [["alice-1", "alice-2"]] and _left(there) == {"bob-1"}
 
 
-@pytest.mark.parametrize("event", ["credential_change", "token_claims_change", "account_enabled", "assurance_level_change"])
+@pytest.mark.parametrize("event", ["credential_change", "token_claims_change", "identifier_changed", "account_enabled",
+                                   "assurance_level_change"])
 def test_events_that_do_not_end_sessions_leave_every_entry(receiver_over_shared_store, event):
     stub, receiver, there, ended = receiver_over_shared_store
     _seed(there)
@@ -379,14 +406,21 @@ def test_the_idle_timeout_is_off_by_default_so_a_revocation_finds_an_unread_sess
     assert index.by_person("urn:uuid:alice") == []
 
 
-@pytest.mark.parametrize("event", ["credential_change", "token_claims_change"])
-def test_ending_on_a_credential_or_claims_change_is_an_opt_in(event):
+def test_the_defaults_request_and_end_on_what_they_did_before():
+    assert EVENT["identifier_changed"] not in DEFAULT_EVENTS_REQUESTED
+    for event in ("identifier_changed", "credential_change", "token_claims_change"):
+        assert EVENT[event] not in DEFAULT_ENDING_EVENTS and EVENT[event] in OPTIONAL_ENDING_EVENTS
+
+
+@pytest.mark.parametrize("event", ["credential_change", "token_claims_change", "identifier_changed"])
+def test_ending_on_a_credential_claims_or_identifier_change_is_an_opt_in(event):
     stub = start_transmitter()
     try:
         _store, here, there = _shared()
         ended = []
         receiver = SignalsReceiver(transmitter=stub.url, session_index=here, poll_interval_ms=60_000,
-                               end_on=[*DEFAULT_ENDING_EVENTS, *CREDENTIAL_ENDING_EVENTS],
+                               end_on=[*DEFAULT_ENDING_EVENTS, *OPTIONAL_ENDING_EVENTS],
+                               events_requested=[*DEFAULT_EVENTS_REQUESTED, EVENT["identifier_changed"]],
                                on_end_sessions=lambda ids, event=None: ended.append(sorted(ids)), log=_quiet())
         receiver.start()
         receiver.stop()
@@ -396,3 +430,83 @@ def test_ending_on_a_credential_or_claims_change_is_an_opt_in(event):
         assert ended == [["alice-1", "alice-2"]] and _left(there) == {"bob-1"}
     finally:
         stub.close()
+
+
+# -- the review's fixes: provider errors, unknown kids, versions, locks, base64url -------------
+
+
+def test_a_provider_error_is_raised_and_deletes_nothing():
+    store = MemoryRecordStore()
+    MemorySessionIndex(store=store, cache_key_provider=_static()).add(_session("L-1"))
+
+    def down(_kid):
+        raise ConnectionError("the KMS is unreachable")
+
+    failing = MemorySessionIndex(store=store, cache_key_provider=CallbackCacheKeyProvider(lambda: ("k1", KEY_1), down, INDEX))
+    with pytest.raises(ConnectionError):
+        failing.contains("L-1")
+    assert MemorySessionIndex(store=store, cache_key_provider=_static()).contains("L-1")
+
+
+def test_an_unknown_kid_is_a_miss_and_a_removal_still_removes_it():
+    store = MemoryRecordStore()
+    MemorySessionIndex(store=store, cache_key_provider=_static()).add(_session("L-1"))
+    other = MemorySessionIndex(store=store, cache_key_provider=StaticCacheKeyProvider({"k2": KEY_2}, "k2", INDEX))
+    assert not other.contains("L-1") and store.get(other.cache.slot("L-1")) is not None
+    assert other.by_person("urn:uuid:alice") == []
+    assert MemorySessionIndex(store=store, cache_key_provider=_static()).by_person("urn:uuid:alice") == ["L-1"]
+    other.remove("L-1")
+    assert store.get(other.cache.slot("L-1")) is None
+
+
+def test_a_version_never_repeats_across_a_re_creation():
+    cache = SealedCache(MemoryRecordStore(), key_provider=_static(), namespace="t")
+    cache.set("s", {"n": 1})
+    _entry, version = cache.read("s", touch=False)
+    assert version not in (None, 1)
+    cache.delete("s")
+    cache.set("s", {"n": 2})  # signed in again under the same id
+    assert cache.replace("s", version, {"n": 3}) is False
+    assert cache.get("s")["n"] == 2
+
+
+def test_get_check_set_is_locked_per_store_object():
+    store = _JsonStore()
+    assert SealedCache(store)._store_lock is SealedCache(store)._store_lock
+    assert SealedCache(store)._store_lock is not SealedCache(_JsonStore())._store_lock
+
+
+def test_base64url_is_strict():
+    for bad in ("AA==", "A+B/", "A", "a b", "AA\n"):
+        with pytest.raises(ValueError):
+            token_cache._unb64u(bad)
+    assert token_cache._unb64u("AAEC") == b"\x00\x01\x02"
+    store = MemoryRecordStore()
+    index = MemorySessionIndex(store=store, cache_key_provider=_static())
+    index.add(_session("L-1"))
+    record = store.get(index.cache.slot("L-1"))
+    record["nonce"] = record["nonce"] + "="
+    store.set(index.cache.slot("L-1"), record)
+    assert not index.contains("L-1") and store.get(index.cache.slot("L-1")) is None
+
+
+def test_indexes_over_one_memory_store_share_its_key():
+    store = MemoryRecordStore()
+    one, two = MemorySessionIndex(store=store), MemorySessionIndex(store=store)
+    one.add(_session("L-1"))
+    assert two.contains("L-1") and two.by_person("urn:uuid:alice") == ["L-1"]
+    assert not MemorySessionIndex().contains("L-1")
+
+
+def test_an_entry_is_listed_before_it_is_written():
+    seen = []
+
+    class _Watching(_JsonStore):
+        def set(self, slot, record):
+            if not slot.startswith("i."):
+                listing = self.get("i." + _b64(hashlib.sha256(b"sub\0urn:uuid:alice").digest()))
+                seen.append(listing is not None and slot in listing["body"]["slots"])
+            super().set(slot, record)
+
+    MemorySessionIndex(store=_Watching()).add(_session("L-1"))
+    assert seen and all(seen)

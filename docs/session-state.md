@@ -12,12 +12,12 @@ Everything that needs nothing outside the process is on; everything that needs t
 
 | Feature | Default | Option |
 |---|---|---|
-| Session index entries sealed with AES-256-GCM | On, with a random key made when the index is built | `MemorySessionIndex(store=..., cache_key_provider=...)` for a store several processes share |
+| Session index entries sealed with AES-256-GCM | On, with a random key the built-in store makes and keeps (indexes over one store object share it) | `MemorySessionIndex(store=..., cache_key_provider=...)` for a store several processes share |
 | Hashed slot keys | On: HMAC-SHA-256 with the provider's index key, SHA-256 with no provider | — |
 | Replay cache records a hash of the issuer and assertion ID | On | — |
 | Idle timeout | Off | `idle_timeout_ms` (milliseconds) |
 | Absolute lifetime | 30 days | `absolute_lifetime_ms`, `0` turns it off |
-| Ending sessions on `credential-change` and `token-claims-change` | Off | `end_on=[*DEFAULT_ENDING_EVENTS, *CREDENTIAL_ENDING_EVENTS]` |
+| Ending sessions on `credential-change`, `token-claims-change` and `identifier-changed` | Off, as in earlier releases; each is handled when delivered | `end_on=[*DEFAULT_ENDING_EVENTS, *OPTIONAL_ENDING_EVENTS]`, and request `identifier-changed` with `events_requested=[*DEFAULT_EVENTS_REQUESTED, EVENT["identifier_changed"]]` |
 | The session's own end (`SessionNotOnOrAfter`, or `expires_at`) | Checked at read, as before | — |
 | Compare-and-set writes | On in the built-in store | `compare_and_set` on a store you supply |
 | Removal on Shared Signals events | On once the application runs a `SignalsReceiver`; nothing changes without one | `end_on=` |
@@ -32,7 +32,9 @@ Each tracked session is an envelope in a store of records:
 {"v": 1, "kid": "...", "nonce": "<12 random bytes, base64url>", "ct": "<ciphertext and tag, base64url>", "version": 3}
 ```
 
-AES-256-GCM comes from `cryptography` (`AESGCM`), with a fresh random nonce on every write. The additional authenticated data is the length-prefixed (4-byte big-endian length, then the bytes) UTF-8 of `iya-token-cache/v1`, the namespace (`saml2-sp/sessions`), the hashed slot key and `kid`: an envelope copied to another slot, namespace or key id does not open. An entry that does not open (a wrong or retired key, tampering, a plaintext record while a key is configured) is no session: it is deleted, and `contains()` answers `False`.
+AES-256-GCM comes from `cryptography` (`AESGCM`), with a fresh random nonce on every write. The additional authenticated data is the length-prefixed (4-byte big-endian length, then the bytes) UTF-8 of `iya-token-cache/v1`, the namespace (`saml2-sp/sessions`), the hashed slot key and `kid`: an envelope copied to another slot, namespace or key id does not open. An entry that does not open (tampering, a malformed envelope, a plaintext record while a key is configured) is no session: it is deleted, and `contains()` answers `False`. An entry sealed under a key id the provider does not know is a miss and is **kept**, so during a rolling key rotation a process that has not yet got the new key, or has already dropped the old one, loses nothing; `remove()` and a Shared Signals removal still delete it. An error the key provider raises (a KMS that cannot be reached) is raised to the caller and deletes nothing.
+
+Each entry's `version` starts at a random 63-bit number and goes up by one on every write, so a compare-and-set that holds the version of a session that was removed and tracked again under the same local id fails. The base64url fields are decoded strictly: the URL-safe alphabet, no padding.
 
 ## Key providers and a shared store
 
@@ -51,7 +53,7 @@ receiver = SignalsReceiver(transmitter, on_end_sessions, session_index=index)
 
 `CallbackCacheKeyProvider(current=..., by_id=..., index_key=...)` (or a subclass of `CacheKeyProvider`) fetches keys from a KMS or a secret manager; the library takes no KMS or store SDK as a dependency. To rotate, add the new key, make it current, and keep the old one until its entries have expired; keep `index_key` the same, since a new one changes every slot.
 
-A store you supply with no provider keeps the entries unencrypted (`{"v": 0, ...}`) and the library logs one warning naming `cache_key_provider`. A store without `compare_and_set` gets get-check-set under a lock in the process, which is atomic within one process only.
+A store you supply with no provider keeps the entries unencrypted (`{"v": 0, ...}`) and the library logs one warning naming `cache_key_provider`. The warning is logged once per process. A store without `compare_and_set` gets get-check-set under a lock held per store object (every index over that store object in the process shares it), which is atomic within one process only.
 
 ## Hashed slot keys
 
@@ -65,7 +67,11 @@ Each entry carries `created_at` and `last_used_at`, checked at every read beside
 
 **The idle timeout is off by default.** The receiver's lookups are not a use, so with an idle timeout an entry the application never reads would expire, and a later Shared Signals revocation could no longer find that session. Turn it on (`idle_timeout_ms`) only when the application reads the index on every request. The absolute lifetime (30 days) stays on.
 
-`contains()` is a use; the receiver's lookups are not. There are no timers; `last_used_at` is written back at most once a minute by compare-and-set. `max_entries` (100 000) still bounds the built-in store at the insert: expired sessions go first, then the oldest.
+`contains()` is a use; the receiver's lookups are not. There are no timers; `last_used_at` is written back at most once a minute by compare-and-set. `max_entries` (100 000) still bounds the built-in store at the insert: the oldest entry goes, found in constant time from the store's own creation order of slots (no identifier, nothing decrypted).
+
+**A session without an end of its own** (no `SessionNotOnOrAfter`) is dropped from the index by the absolute lifetime after 30 days, and a Shared Signals event after that no longer finds it. Set `absolute_lifetime_ms` to the longest session the application keeps, or `0` to turn it off.
+
+An entry is listed in its person, email and IdP-session indexes before it is written and again after, so a removal by person that runs while it is being tracked still finds it.
 
 ## Shared Signals
 
@@ -75,8 +81,7 @@ The receiver ends the sessions the event names and removes them from the index, 
 |---|---|
 | CAEP `session-revoked` | that IdP session when the subject names one, else every session of the person |
 | RISC `sessions-revoked`, `account-disabled`, `account-purged`, `credential-compromise` | every session of the person (as before) |
-| RISC `identifier-changed` | every session of the person: they are indexed under the identifier that changed. New, and now requested by default |
-| CAEP `credential-change`, `token-claims-change` | nothing, as before: the service provider caches no token or claim a new sign-in would replace. Opt in with `end_on=[*DEFAULT_ENDING_EVENTS, *CREDENTIAL_ENDING_EVENTS]` |
+| CAEP `credential-change`, `token-claims-change`, RISC `identifier-changed` | nothing, as before: handled when delivered, but not ending a session by default, and `identifier-changed` is not requested by default, so the defaults are those of earlier releases. Opt in with `end_on=[*DEFAULT_ENDING_EVENTS, *OPTIONAL_ENDING_EVENTS]`, and add `EVENT["identifier_changed"]` to `events_requested` |
 
 ## Redaction
 
