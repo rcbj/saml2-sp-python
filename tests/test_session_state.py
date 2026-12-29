@@ -722,3 +722,15 @@ def test_removing_an_entry_whose_listing_is_under_an_unknown_key_succeeds():
     assert store.get(c.slot("s")) is None
     with pytest.raises(token_cache.KeyUnavailableError):
         c.set("t", {"p": "x"})  # an add still refuses
+
+
+def test_an_entry_with_no_creation_time_is_covered_by_any_late_retry_and_is_never_stamped():
+    store = token_cache.MemoryRecordStore()
+    cache = token_cache.SealedCache(store, namespace="t", absolute_lifetime_ms=0, idle_timeout_ms=0)
+    slot = cache.slot("s")
+    # As a release before creation times were kept wrote it: no created_at.
+    store.set(slot, {"v": 0, "version": 5, "body": {"version": 5, "last_used_at": 1.0, "entry": {"p": "x"}}})
+    assert cache.read("s")[0] == {"p": "x"}  # read, and touched
+    assert "created_at" not in store.get(slot)["body"], "a read never stamps a creation time"
+    assert cache.delete_if_created_by("s", 0.0) is True
+    assert store.get(slot) is None
