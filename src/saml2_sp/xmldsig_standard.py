@@ -58,7 +58,10 @@ def verify(el: etree._Element, cert: x509.Certificate, digests: list[str]) -> et
         # whatever SignatureContext the document itself names.
         signature_context=b"",
     )
-    result = XMLVerifier().verify(el, x509_cert=cert, expect_config=config, id_attribute="ID")
+    # The same detached copy signxml would make, without the element's tail: text after the element
+    # in its document is not part of it (signxml's own copy would keep it and fail to parse).
+    detached = etree.fromstring(etree.tostring(el, with_tail=False))
+    result = XMLVerifier().verify(detached, x509_cert=cert, expect_config=config, id_attribute="ID")
     if result.signed_xml is None:
         raise ValueError("the signed data is not XML")
     return result.signed_xml
