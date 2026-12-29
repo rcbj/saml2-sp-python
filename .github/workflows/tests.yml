@@ -33,6 +33,6 @@ jobs:
       - uses: actions/checkout@v7
       - run: >-
           docker run --rm -v "$PWD:/src:ro" python:3.15-slim sh -c
-          'pip install --no-cache-dir --upgrade /src
+          'cp -r /src /tmp/pkg && pip install --no-cache-dir --upgrade /tmp/pkg
           && pip list 2>/dev/null | grep -Ei "^(lxml|xmlsec|signxml|joserfc) "
           && python -c "import xmlsec, signxml; print(xmlsec.get_libxml_version())"'
