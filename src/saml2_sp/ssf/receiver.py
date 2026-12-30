@@ -497,7 +497,7 @@ class SignalsReceiver:
         when = _set_time(payload, time.time() if arrived is None else arrived) + self._retry_tolerance_sec
         for event_type, body in events.items():
             subject = subject_of(payload.get("sub_id") if payload.get("sub_id") is not None else (body or {}).get("subject") if isinstance(body, dict) else None, self._config["issuer"])
-            sessions = self._looking_up(jti, event_type, subject, when, body, payload)
+            sessions, lookup_error = self._looking_up(jti, event_type, subject)
             ends = event_type in self._end_on and len(sessions) > 0
             event = SignalEvent(
                 type=event_type, payload=body or {}, subject=subject, jti=jti, sessions=sessions, ended=ends,
@@ -515,6 +515,8 @@ class SignalsReceiver:
                             removed.append(local_id)
                 finally:
                     self._tell_ended(removed, event)
+            if lookup_error is not None:
+                self._lookup_unfinished(jti, event_type, subject, when, body, payload, lookup_error)
             for handler in [*(self._handlers.get(event_type) or []), *(self._handlers.get("*") or [])]:
                 try:
                     handler(event)
@@ -527,15 +529,35 @@ class SignalsReceiver:
         # Only CAEP session-revoked is narrowed to the session a complex subject names; an
         # account-wide event (account-disabled, credential-compromise, ...) ends every session of
         # the user, and of the named session too.
+        found: list = []
+        unreadable: list = []
+        problem = None
+
+        def look(kind, value):
+            nonlocal problem
+            try:
+                ids = list(self._lookup(kind, value))
+            except KeyUnavailableError as err:
+                ids = list(getattr(err, "found", []) or [])
+                unreadable.extend(getattr(err, "unreadable", []) or [])
+                problem = err
+            found.extend(one for one in ids if one not in found)
+
         if event_type == EVENT["session_revoked"] and subject.get("idp_session"):
-            return list(self._lookup("sid", subject["idp_session"]))
-        found = []
-        if subject.get("person"):
-            found = list(self._lookup("sub", subject["person"]))
-        elif subject.get("email"):
-            found = list(self._lookup("email", subject["email"]))
-        if subject.get("idp_session"):
-            found += [one for one in self._lookup("sid", subject["idp_session"]) if one not in found]
+            look("sid", subject["idp_session"])
+        else:
+            if subject.get("person"):
+                look("sub", subject["person"])
+            elif subject.get("email"):
+                look("email", subject["email"])
+            if subject.get("idp_session"):
+                look("sid", subject["idp_session"])
+        if problem is not None:
+            # The readable sessions travel with the error, so the caller ends them first.
+            err = KeyUnavailableError(str(problem))
+            err.found = found
+            err.unreadable = unreadable
+            raise err
         return found
 
     def _lookup(self, kind: str, value) -> list:
@@ -670,20 +692,24 @@ class SignalsReceiver:
         self._refused_removals += 1
         return True
 
-    def _looking_up(self, jti, event_type: str, subject: dict, when: float, body, payload) -> list:
-        """The sessions an event names. A lookup failure leaves the SET to be delivered again,
-        within the bound; past it the whole ending (lookup, removals, callback) is retried
-        locally and the SET is refused."""
+    def _looking_up(self, jti, event_type: str, subject: dict) -> tuple:
+        """(the sessions an event names that could be read, the lookup error or None). A
+        lookup that could read only some of them returns those with the error."""
         try:
-            return self._sessions_for(event_type, subject)
+            return self._sessions_for(event_type, subject), None
         except Exception as err:
-            if not self._past_bound(jti, event_type, "looking up the sessions it names", err):
-                raise _ForgetPending(f"a lookup failed ({type(err).__name__})") from err
-            iat = payload.get("iat") if isinstance(payload.get("iat"), (int, float)) and not isinstance(payload.get("iat"), bool) else None
-            txn = payload.get("txn") if isinstance(payload.get("txn"), str) else None
-            self._retries.add(event_type, lambda: self._end_later(jti, event_type, subject, when, body, iat, txn),
-                              time.time() + self._retry_lifetime())
-            return []
+            return list(getattr(err, "found", []) or []), err
+
+    def _lookup_unfinished(self, jti, event_type: str, subject: dict, when: float, body, payload, err) -> None:
+        """After the readable sessions were ended: a lookup that could not read every session
+        leaves the SET to be delivered again, within the bound; past it the rest of the ending
+        is retried locally and the SET is refused."""
+        if not self._past_bound(jti, event_type, "looking up the sessions it names", err):
+            raise _ForgetPending(f"a lookup failed ({type(err).__name__})") from err
+        iat = payload.get("iat") if isinstance(payload.get("iat"), (int, float)) and not isinstance(payload.get("iat"), bool) else None
+        txn = payload.get("txn") if isinstance(payload.get("txn"), str) else None
+        self._retries.add(event_type, lambda: self._end_later(jti, event_type, subject, when, body, iat, txn),
+                          time.time() + self._retry_lifetime())
 
     def _end_later(self, jti, event_type: str, subject: dict, when: float, body, iat=None, txn=None) -> None:
         """A local retry of an ending whose lookup failed: only sessions tracked at or before
@@ -691,7 +717,8 @@ class SignalsReceiver:
         if event_type not in self._end_on:
             return
         ended, failure = [], None
-        for local_id in self._sessions_for(event_type, subject):
+        ids, lookup_error = self._looking_up(jti, event_type, subject)
+        for local_id in ids:
             try:
                 if self._forget(local_id, created_before=when):
                     ended.append(local_id)
@@ -704,8 +731,19 @@ class SignalsReceiver:
                 self._on_end(ended, event)
             except Exception as err:
                 self._log.error(f"ssf: onEndSessions threw for {event_type} (a local retry of SET {jti}): {err}")
+        if isinstance(lookup_error, KeyUnavailableError) and getattr(lookup_error, "unreadable", None):
+            # Past the bound: a session listed under the person that this process cannot read
+            # is deleted without reading it. Its id cannot be read, so the callback is not told.
+            drop = getattr(self._index, "drop_unreadable_slots", None)
+            if callable(drop):
+                dropped = drop(lookup_error.unreadable)
+                if dropped:
+                    self._log.warn(f"ssf: a local retry of SET {jti} ({event_type}) removed {dropped} session(s) it could not read")
+                lookup_error = None
         if failure is not None:
             raise failure  # kept on the list; the sessions already ended are not asked again
+        if lookup_error is not None:
+            raise lookup_error
 
     def _forgetting(self, jti, event_type: str, local_id: str, when: float, event=None):
         """Removes a session an event ends. A failure of any kind leaves the SET unacknowledged

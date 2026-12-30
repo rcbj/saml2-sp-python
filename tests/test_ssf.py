@@ -666,7 +666,7 @@ def test_untrack_of_a_session_under_an_unknown_key_returns_and_removes_it():
     assert store.get(index.cache.slot("L-w1")) is None
 
 
-def test_a_set_ends_every_session_listed_under_the_person_whatever_key_it_is_sealed_under(stub):
+def test_a_set_ends_the_sessions_it_can_read_and_retries_the_rest(stub):
     from saml2_sp.token_cache import MemoryRecordStore
 
     store = MemoryRecordStore()
@@ -682,8 +682,30 @@ def test_a_set_ends_every_session_listed_under_the_person_whatever_key_it_is_sea
     jti = put_set(stub, EVENT["account_disabled"], {"format": "iss_sub", "iss": stub.url, "sub": "urn:uuid:xan"})
     receiver.poll_once()
     receiver.poll_once()
-    assert jti not in stub.acked and jti not in stub.errs, "left to be delivered again, not acknowledged with one left"
-    assert ended == []
+    assert ended == [["L-x2"]], "the session it can read is ended at once"
+    assert jti not in stub.acked and jti not in stub.errs, "left to be delivered again for the one it cannot read"
+
+
+def test_past_the_bound_a_retry_removes_a_listed_session_it_cannot_read(stub):
+    from saml2_sp.token_cache import MemoryRecordStore
+
+    store = MemoryRecordStore()
+    MemorySessionIndex(store=store, cache_key_provider=_keys("k1", "k2")("k1")).add(
+        {"local_id": "L-x1", "person": "urn:uuid:xan", "email": "xan@example.com", "idp_session": "IDP-X1", "expires_at": None})
+    MemorySessionIndex(store=store, cache_key_provider=_keys("k1", "k2")("k2")).add(
+        {"local_id": "L-x2", "person": "urn:uuid:xan", "email": "xan@example.com", "idp_session": "IDP-X2", "expires_at": None})
+    ended = []
+    receiver = SignalsReceiver(transmitter=stub.url, on_end_sessions=lambda ids, event=None: ended.append(list(ids)), session_index=MemorySessionIndex(
+        store=store, cache_key_provider=_keys("k2")("k2")), log=_quiet(), session_removal_retry_sec=0)
+    receiver.start()
+    receiver.stop()
+    jti = put_set(stub, EVENT["account_disabled"], {"format": "iss_sub", "iss": stub.url, "sub": "urn:uuid:xan"})
+    receiver.poll_once()
+    receiver.poll_once()
+    assert jti in stub.errs and ended == [["L-x2"]]
+    receiver.poll_once()  # the retry removes the session it cannot read; its id cannot be reported
+    assert store.get(receiver._index.cache.slot("L-x1")) is None
+    assert len(receiver._retries) == 0 and ended == [["L-x2"]]
 
 
 def test_a_retry_whose_session_is_already_gone_tells_the_callback_once(stub):

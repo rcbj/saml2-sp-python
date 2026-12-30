@@ -121,7 +121,7 @@ class MemorySessionIndex:
         """Remove ``local_id`` and return it, even when it has already expired.
 
         A session under a key this process does not hold is deleted by compare-and-set on its
-        version, as remove() does, and returned as {"local_id": local_id} alone: its identifiers
+        version, as remove() does, and returned as {"local_id": local_id, "expires_at": None}: its identifiers
         cannot be read, so it owes no Remove Subject call. With created_before (seconds since
         the epoch), only a session tracked at or before it, compared to the second, and one
         under an unknown key raises KeyUnavailableError, since its age cannot be judged."""
@@ -173,13 +173,36 @@ class MemorySessionIndex:
         raise CacheContentionError("the session kept changing while it was being removed")
 
     def find_strict(self, kind: str, value) -> list[str]:
-        """The local ids listed under one name ("sub", "email", "sid"); a listed session under a
-        key this process does not hold raises KeyUnavailableError rather than being left out.
-        A Shared Signals receiver looks up through this, so a SET ends every session listed
-        under the person, whatever key it is sealed under."""
+        """The local ids listed under one name ("sub", "email", "sid"). When some listed session
+        is under a key this process does not hold, KeyUnavailableError is raised after the rest
+        are read, carrying .found (the local ids it could read) and .unreadable (the slots it
+        could not). A Shared Signals receiver looks up through this, so a SET ends the sessions
+        it can read and retries the rest."""
         if kind == "email" and isinstance(value, str):
             value = value.lower()
-        return self._find(kind, value, strict=True)
+        try:
+            return self._find(kind, value, strict=True)
+        except KeyUnavailableError as err:
+            found = [str(entry["local_id"]) for entry in getattr(err, "found", []) if entry.get("local_id")]
+            again = KeyUnavailableError(str(err))
+            again.found = found
+            again.unreadable = list(getattr(err, "unreadable", []))
+            raise again from err
+
+    def drop_unreadable_slots(self, slots) -> int:
+        """Deletes each slot that still holds a record under a key this process does not hold,
+        by compare-and-set on its version; returns how many. Its listings are dropped by the
+        next look-up that finds them stale."""
+        dropped = 0
+        for slot in slots:
+            for _ in range(_CAS_ATTEMPTS):
+                body, version = self._cache._read_slot(slot)
+                if body is not None or version is None:
+                    break
+                if self._cache._cas(slot, version, None):
+                    dropped += 1
+                    break
+        return dropped
 
     def _find(self, kind: str, value, strict: bool = False) -> list[str]:
         if not value:
