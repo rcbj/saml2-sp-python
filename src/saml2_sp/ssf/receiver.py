@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import threading
 import time
@@ -159,6 +160,20 @@ def _failed_for(now, first):
     return "longer than this process remembers" if first == float("-inf") else f"{int(now - first)} s"
 
 
+def _number(value):
+    """A JSON number (not a bool) as a float, or None for anything else. A number that is not
+    finite (Python's json reads Infinity, -Infinity and NaN) raises ValueError."""
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        raise ValueError("not a finite number") from None
+    if not math.isfinite(number):
+        raise ValueError("not a finite number")
+    return number
+
+
 def _set_time(payload, arrived):
     """The earlier of the SET's iat (when it carries a number) and the time it arrived, which
     for a SET delivered again is the time of its first failure."""
@@ -273,6 +288,8 @@ class SignalsReceiver:
         return self
 
     def track(self, local_id: str, login, expires_at=None) -> None:
+        """Tracks a local session. local_id must be unique for each sign-in and never reused:
+        it names the session in the index, in every retry and to on_end_sessions."""
         record = tracked_from(local_id, login, self._subject_attribute, expires_at)
         with self._subject_lock:
             self._index.add(record)
@@ -493,16 +510,20 @@ class SignalsReceiver:
         events = payload.get("events")
         if not isinstance(events, dict) or not events:
             raise SamlError("validation", "the SET carries no events")
-        # Toward revocation: a retry also ends what was created up to the tolerance after it.
-        raw_iat = payload.get("iat")
+        try:
+            iat = _number(payload.get("iat"))
+        except ValueError:
+            raise SamlError("validation", "the SET's iat is not a finite number") from None
         # A SET this old is past the bound however this process remembers its jti.
-        self._set_iat = float(raw_iat) if isinstance(raw_iat, (int, float)) and not isinstance(raw_iat, bool) else None
+        self._set_iat = iat
+        # Toward revocation: a retry also ends what was created up to the tolerance after it.
         arrived = self._windows.seen(jti)
         when = _set_time(payload, time.time() if arrived is None else arrived) + self._retry_tolerance_sec
         for event_type, body in events.items():
             subject = subject_of(payload.get("sub_id") if payload.get("sub_id") is not None else (body or {}).get("subject") if isinstance(body, dict) else None, self._config["issuer"])
             sessions, lookup_error = self._looking_up(jti, event_type, subject)
             ends = event_type in self._end_on and len(sessions) > 0
+            queued: list = []  # sessions whose removal is retried on its own
             event = SignalEvent(
                 type=event_type, payload=body or {}, subject=subject, jti=jti, sessions=sessions, ended=ends,
                 iat=payload.get("iat") if isinstance(payload.get("iat"), (int, float)) and not isinstance(payload.get("iat"), bool) else None,
@@ -515,12 +536,14 @@ class SignalsReceiver:
                 removed = []
                 try:
                     for local_id in sessions:
-                        if self._forgetting(jti, event_type, local_id, when, event) is not _QUEUED:
+                        if self._forgetting(jti, event_type, local_id, when, event) is _QUEUED:
+                            queued.append(local_id)
+                        else:
                             removed.append(local_id)
                 finally:
                     self._tell_ended(removed, event)
-            if lookup_error is not None:
-                self._lookup_unfinished(jti, event_type, subject, when, body, payload, lookup_error)
+            if lookup_error is not None and event_type in self._end_on:
+                self._lookup_unfinished(jti, event_type, subject, when, body, payload, lookup_error, queued)
             for handler in [*(self._handlers.get(event_type) or []), *(self._handlers.get("*") or [])]:
                 try:
                     handler(event)
@@ -536,14 +559,18 @@ class SignalsReceiver:
         found: list = []
         unreadable: list = []
         problem = None
+        listings_read = True
 
         def look(kind, value):
-            nonlocal problem
+            nonlocal problem, listings_read
             try:
                 ids = list(self._lookup(kind, value))
             except KeyUnavailableError as err:
                 ids = list(getattr(err, "found", []) or [])
-                unreadable.extend(getattr(err, "unreadable", []) or [])
+                listed = list(getattr(err, "unreadable", []) or [])
+                if not listed:
+                    listings_read = False  # the listing itself could not be read
+                unreadable.extend(one for one in listed if one not in unreadable)
                 problem = err
             found.extend(one for one in ids if one not in found)
 
@@ -561,6 +588,7 @@ class SignalsReceiver:
             err = KeyUnavailableError(str(problem))
             err.found = found
             err.unreadable = unreadable
+            err.listings_read = listings_read
             raise err
         return found
 
@@ -706,25 +734,57 @@ class SignalsReceiver:
         except Exception as err:
             return list(getattr(err, "found", []) or []), err
 
-    def _lookup_unfinished(self, jti, event_type: str, subject: dict, when: float, body, payload, err) -> None:
+    def _lookup_unfinished(self, jti, event_type: str, subject: dict, when: float, body, payload, err,
+                           queued=()) -> None:
         """After the readable sessions were ended: a lookup that could not read every session
         leaves the SET to be delivered again, within the bound; past it the rest of the ending
-        is retried locally and the SET is refused."""
+        is retried locally and the SET is refused. The sessions listed then that could not be
+        read travel with the retry, with the version each held, and sessions whose removal is
+        retried on its own (queued) are left to that retry."""
         if not self._past_bound(jti, event_type, "looking up the sessions it names", err):
             raise _ForgetPending(f"a lookup failed ({type(err).__name__})") from err
-        iat = payload.get("iat") if isinstance(payload.get("iat"), (int, float)) and not isinstance(payload.get("iat"), bool) else None
+        iat = _number(payload.get("iat"))
         txn = payload.get("txn") if isinstance(payload.get("txn"), str) else None
-        self._retries.add(event_type, lambda: self._end_later(jti, event_type, subject, when, body, iat, txn),
+        listed = None
+        if isinstance(err, KeyUnavailableError) and getattr(err, "listings_read", False):
+            listed = [tuple(one) for one in (getattr(err, "unreadable", None) or [])] or None
+        skip = frozenset(queued)
+        self._retries.add(event_type,
+                          lambda: self._end_later(jti, event_type, subject, when, body, iat, txn, listed, skip),
                           time.time() + self._retry_lifetime())
 
-    def _end_later(self, jti, event_type: str, subject: dict, when: float, body, iat=None, txn=None) -> None:
+    def _end_later(self, jti, event_type: str, subject: dict, when: float, body, iat=None, txn=None,
+                   listed=None, skip=frozenset()) -> None:
         """A local retry of an ending whose lookup failed: only sessions tracked at or before
-        when are removed, and the callback is told of those."""
+        when are removed, and the callback is told of those. Of the sessions it could not read,
+        only those listed when the event arrived (listed, (slot, version) pairs) are removed,
+        each only while it still holds the version it held then; one written since is kept, and
+        keeps the retry on the list until it can be judged or the retry expires."""
         if event_type not in self._end_on:
             return
         ended, failure = [], None
         ids, lookup_error = self._looking_up(jti, event_type, subject)
+        if listed is not None and isinstance(lookup_error, KeyUnavailableError) \
+                and getattr(lookup_error, "listings_read", False):
+            # What cannot be read now is judged by what was listed when the event arrived:
+            # a session listed since is newer than the event, and is not this retry's.
+            lookup_error = None
+        changed = 0
+        if listed:
+            drop = getattr(self._index, "drop_unreadable_slots", None)
+            if callable(drop):
+                result = drop(listed)
+                ids = list(ids) + [one for one in result.get("readable", []) if one not in ids]
+                changed = int(result.get("changed", 0))
+                if result.get("dropped"):
+                    # Its id cannot be read, so the callback is not told.
+                    self._log.warn(f"ssf: a local retry of SET {jti} ({event_type}) removed "
+                                   f"{result['dropped']} session(s) it could not read")
+            else:
+                changed = len(listed)
         for local_id in ids:
+            if local_id in skip:
+                continue
             try:
                 if self._forget(local_id, created_before=when):
                     ended.append(local_id)
@@ -737,19 +797,12 @@ class SignalsReceiver:
                 self._on_end(ended, event)
             except Exception as err:
                 self._log.error(f"ssf: onEndSessions threw for {event_type} (a local retry of SET {jti}): {err}")
-        if isinstance(lookup_error, KeyUnavailableError) and getattr(lookup_error, "unreadable", None):
-            # Past the bound: a session listed under the person that this process cannot read
-            # is deleted without reading it. Its id cannot be read, so the callback is not told.
-            drop = getattr(self._index, "drop_unreadable_slots", None)
-            if callable(drop):
-                dropped = drop(lookup_error.unreadable)
-                if dropped:
-                    self._log.warn(f"ssf: a local retry of SET {jti} ({event_type}) removed {dropped} session(s) it could not read")
-                lookup_error = None
         if failure is not None:
             raise failure  # kept on the list; the sessions already ended are not asked again
         if lookup_error is not None:
             raise lookup_error
+        if changed:
+            raise KeyUnavailableError(f"{changed} session(s) listed when the SET arrived changed before they could be removed")
 
     def _forgetting(self, jti, event_type: str, local_id: str, when: float, event=None):
         """Removes a session an event ends. A failure of any kind leaves the SET unacknowledged

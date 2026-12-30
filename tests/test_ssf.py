@@ -165,15 +165,8 @@ def login(person: str, session_index: str):
 
 
 @pytest.fixture()
-def own_stub():
-    """A transmitter of the test's own, for a test that leaves a SET undelivered."""
-    server = start_transmitter()
-    yield server
-    server.close()
-
-
-@pytest.fixture(scope="module")
 def stub():
+    """A transmitter of each test's own: a SET one test leaves undelivered never reaches another."""
     server = start_transmitter()
     yield server
     server.close()
@@ -674,8 +667,7 @@ def test_untrack_of_a_session_under_an_unknown_key_returns_and_removes_it():
     assert store.get(index.cache.slot("L-w1")) is None
 
 
-def test_a_set_ends_the_sessions_it_can_read_and_retries_the_rest(own_stub):
-    stub = own_stub
+def test_a_set_ends_the_sessions_it_can_read_and_retries_the_rest(stub):
     from saml2_sp.token_cache import MemoryRecordStore
 
     store = MemoryRecordStore()
@@ -695,8 +687,7 @@ def test_a_set_ends_the_sessions_it_can_read_and_retries_the_rest(own_stub):
     assert jti not in stub.acked and jti not in stub.errs, "left to be delivered again for the one it cannot read"
 
 
-def test_past_the_bound_a_retry_removes_a_listed_session_it_cannot_read(own_stub):
-    stub = own_stub
+def test_past_the_bound_a_retry_removes_a_listed_session_it_cannot_read(stub):
     from saml2_sp.token_cache import MemoryRecordStore
 
     store = MemoryRecordStore()
@@ -789,8 +780,8 @@ def test_running_out_of_the_retry_budget_is_logged_once():
     assert len(log.warnings) == 1, "a list within the budget logs nothing"
 
 
-def test_a_set_older_than_the_bound_is_past_it_however_its_jti_is_remembered(own_stub):
-    receiver = SignalsReceiver(transmitter=own_stub.url, on_end_sessions=lambda ids, event=None: None, log=_quiet())
+def test_a_set_older_than_the_bound_is_past_it_however_its_jti_is_remembered(stub):
+    receiver = SignalsReceiver(transmitter=stub.url, on_end_sessions=lambda ids, event=None: None, log=_quiet())
     receiver.start()
     receiver.stop()
     receiver.track("L-z1", login("zed", "IDP-Z1"))
@@ -799,9 +790,122 @@ def test_a_set_older_than_the_bound_is_past_it_however_its_jti_is_remembered(own
         raise ConnectionError("the store is down")
 
     receiver._index.take = down
-    jti = put_set(own_stub, EVENT["account_disabled"], {"format": "iss_sub", "iss": own_stub.url, "sub": "urn:uuid:zed"},
+    jti = put_set(stub, EVENT["account_disabled"], {"format": "iss_sub", "iss": stub.url, "sub": "urn:uuid:zed"},
                iat=int(time.time()) - 16 * 60)
     receiver.poll_once()
     receiver.poll_once()
-    assert jti in own_stub.errs, "refused at once: its iat is more than 15 minutes ago"
+    assert jti in stub.errs, "refused at once: its iat is more than 15 minutes ago"
     assert len(receiver._retries) == 1
+
+
+def _xan_split(store, unreadable_ids, readable_ids):
+    """Sessions of xan: those in unreadable_ids sealed under k1 (which the receiver lacks), the
+    rest under k2."""
+    for local_id in unreadable_ids:
+        MemorySessionIndex(store=store, cache_key_provider=_keys("k1", "k2")("k1")).add(
+            {"local_id": local_id, "person": "urn:uuid:xan", "email": "xan@example.com",
+             "idp_session": "IDP-" + local_id, "expires_at": None})
+    for local_id in readable_ids:
+        MemorySessionIndex(store=store, cache_key_provider=_keys("k1", "k2")("k2")).add(
+            {"local_id": local_id, "person": "urn:uuid:xan", "email": "xan@example.com",
+             "idp_session": "IDP-" + local_id, "expires_at": None})
+
+
+def _poll_until(receiver, done, times=4):
+    for _ in range(times):
+        receiver.poll_once()
+        if done():
+            return
+    raise AssertionError("never happened")
+
+
+def test_a_retry_keeps_an_unreadable_session_listed_after_the_set(stub):
+    from saml2_sp.token_cache import MemoryRecordStore
+
+    store = MemoryRecordStore()
+    _xan_split(store, ["L-x1"], [])
+    receiver = SignalsReceiver(transmitter=stub.url, on_end_sessions=lambda ids, event=None: None, session_index=MemorySessionIndex(
+        store=store, cache_key_provider=_keys("k2")("k2")), log=_quiet(), session_removal_retry_sec=0)
+    receiver.start()
+    receiver.stop()
+    put_set(stub, EVENT["account_disabled"], {"format": "iss_sub", "iss": stub.url, "sub": "urn:uuid:xan"})
+    _poll_until(receiver, lambda: len(receiver._retries) == 1)
+    _xan_split(store, ["L-x3"], [])  # another node's sign-in, after the SET
+    receiver.poll_once()
+    assert store.get(receiver._index.cache.slot("L-x1")) is None, "listed when the SET arrived: removed"
+    assert store.get(receiver._index.cache.slot("L-x3")) is not None, "listed after it: kept"
+    assert len(receiver._retries) == 0
+
+
+def test_a_retry_keeps_an_unreadable_session_written_again_before_the_drop(stub):
+    from saml2_sp.token_cache import MemoryRecordStore
+
+    store = MemoryRecordStore()
+    _xan_split(store, ["L-x1"], [])
+    receiver = SignalsReceiver(transmitter=stub.url, on_end_sessions=lambda ids, event=None: None, session_index=MemorySessionIndex(
+        store=store, cache_key_provider=_keys("k2")("k2")), log=_quiet(), session_removal_retry_sec=0)
+    receiver.start()
+    receiver.stop()
+    put_set(stub, EVENT["account_disabled"], {"format": "iss_sub", "iss": stub.url, "sub": "urn:uuid:xan"})
+    _poll_until(receiver, lambda: len(receiver._retries) == 1)
+    before = store.get(receiver._index.cache.slot("L-x1"))["version"]
+    _xan_split(store, ["L-x1"], [])  # written again by a node holding k1: a new version
+    assert store.get(receiver._index.cache.slot("L-x1"))["version"] != before
+    receiver.poll_once()
+    assert store.get(receiver._index.cache.slot("L-x1")) is not None, "a changed version is not deleted"
+    assert len(receiver._retries) == 1, "and the retry stays on the list"
+
+
+def test_a_session_whose_removal_is_retried_on_its_own_is_reported_once(stub):
+    from saml2_sp.token_cache import MemoryRecordStore
+
+    store = MemoryRecordStore()
+    _xan_split(store, ["L-q2"], ["L-q1"])
+    ended = []
+    index = MemorySessionIndex(store=store, cache_key_provider=_keys("k2")("k2"))
+    receiver = SignalsReceiver(transmitter=stub.url, on_end_sessions=lambda ids, event=None: ended.extend(ids),
+                               session_index=index, log=_quiet(), session_removal_retry_sec=0)
+    receiver.start()
+    receiver.stop()
+    real = index.take
+    calls = []
+
+    def take(local_id, **kwargs):
+        calls.append(local_id)
+        if len(calls) <= 2:
+            raise ConnectionError("the store is down")  # the SET's removal, then its first retry
+        return real(local_id, **kwargs)
+
+    index.take = take
+    put_set(stub, EVENT["account_disabled"], {"format": "iss_sub", "iss": stub.url, "sub": "urn:uuid:xan"})
+    _poll_until(receiver, lambda: len(receiver._retries) == 2)
+    for _ in range(3):
+        receiver.poll_once()
+    assert ended.count("L-q1") == 1, "told once, by its own retry"
+    assert len(receiver._retries) == 0
+
+
+def test_a_lookup_that_fails_for_an_event_that_ends_nothing_is_acknowledged(stub):
+    from saml2_sp.token_cache import MemoryRecordStore
+
+    store = MemoryRecordStore()
+    _xan_split(store, ["L-x1"], [])
+    receiver = SignalsReceiver(transmitter=stub.url, on_end_sessions=lambda ids, event=None: None, session_index=MemorySessionIndex(
+        store=store, cache_key_provider=_keys("k2")("k2")), log=_quiet())
+    receiver.start()
+    receiver.stop()
+    jti = put_set(stub, EVENT["credential_change"], {"format": "iss_sub", "iss": stub.url, "sub": "urn:uuid:xan"})
+    _poll_until(receiver, lambda: jti in stub.acked)
+    assert len(receiver._retries) == 0
+
+
+@pytest.mark.parametrize("iat", [float("inf"), float("-inf"), float("nan")])
+def test_an_iat_that_is_not_a_finite_number_is_refused(stub, iat):
+    receiver = SignalsReceiver(transmitter=stub.url, on_end_sessions=lambda ids, event=None: None, log=_quiet())
+    receiver.start()
+    receiver.stop()
+    receiver.track("L-n1", login("nan", "IDP-N1"))
+    jti = put_set(stub, EVENT["account_disabled"], {"format": "iss_sub", "iss": stub.url, "sub": "urn:uuid:nan"}, iat=iat)
+    _poll_until(receiver, lambda: jti in stub.errs)
+    assert "finite" in stub.errs[jti]["description"]
+    assert receiver._index.contains("L-n1"), "an invalid SET ends nothing"

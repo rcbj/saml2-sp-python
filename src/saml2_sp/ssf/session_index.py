@@ -175,8 +175,8 @@ class MemorySessionIndex:
     def find_strict(self, kind: str, value) -> list[str]:
         """The local ids listed under one name ("sub", "email", "sid"). When some listed session
         is under a key this process does not hold, KeyUnavailableError is raised after the rest
-        are read, carrying .found (the local ids it could read) and .unreadable (the slots it
-        could not). A Shared Signals receiver looks up through this, so a SET ends the sessions
+        are read, carrying .found (the local ids it could read) and .unreadable (a (slot,
+        version) pair for each it could not). A Shared Signals receiver looks up through this, so a SET ends the sessions
         it can read and retries the rest."""
         if kind == "email" and isinstance(value, str):
             value = value.lower()
@@ -189,20 +189,33 @@ class MemorySessionIndex:
             again.unreadable = list(getattr(err, "unreadable", []))
             raise again from err
 
-    def drop_unreadable_slots(self, slots) -> int:
-        """Deletes each slot that still holds a record under a key this process does not hold,
-        by compare-and-set on its version; returns how many. Its listings are dropped by the
-        next look-up that finds them stale."""
-        dropped = 0
-        for slot in slots:
+    def drop_unreadable_slots(self, listed) -> dict:
+        """For the (slot, version) pairs a strict look-up could not read: deletes each slot that
+        still holds that same version, by compare-and-set, so only the sessions listed when the
+        look-up ran are removed. A slot written since (a newer sign-in, a record sealed again) is
+        never deleted here. Returns {"dropped": n, "readable": [local ids that can be read now],
+        "changed": n (slots written since)}; a slot that is gone is in none of them. Its
+        listings are dropped by the next look-up that finds them stale."""
+        dropped, readable, changed = 0, [], 0
+        for slot, expected in listed:
             for _ in range(_CAS_ATTEMPTS):
                 body, version = self._cache._read_slot(slot)
-                if body is not None or version is None:
+                if body is None and version is None:
                     break
-                if self._cache._cas(slot, version, None):
+                if body is not None:
+                    entry = body.get("entry") if isinstance(body.get("entry"), dict) else {}
+                    if entry.get("local_id") and str(entry["local_id"]) not in readable:
+                        readable.append(str(entry["local_id"]))
+                    break
+                if version != expected:
+                    changed += 1
+                    break
+                if self._cache._cas(slot, expected, None):
                     dropped += 1
                     break
-        return dropped
+            else:
+                changed += 1
+        return {"dropped": dropped, "readable": readable, "changed": changed}
 
     def _find(self, kind: str, value, strict: bool = False) -> list[str]:
         if not value:
