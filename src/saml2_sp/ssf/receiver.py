@@ -209,6 +209,7 @@ class SignalsReceiver:
         self._removal_retry_sec = float(session_removal_retry_sec)
         self._retry_tolerance_sec = float(retry_clock_tolerance_sec)
         self._windows = _FailureWindows()
+        self._set_iat = None  # the iat of the SET being handled; the poll thread only
         self._retries = _LocalRetries(self._log)
         self._refused_removals = 0  # in the SET being handled; the poll thread only
         self._config = None
@@ -493,6 +494,9 @@ class SignalsReceiver:
         if not isinstance(events, dict) or not events:
             raise SamlError("validation", "the SET carries no events")
         # Toward revocation: a retry also ends what was created up to the tolerance after it.
+        raw_iat = payload.get("iat")
+        # A SET this old is past the bound however this process remembers its jti.
+        self._set_iat = float(raw_iat) if isinstance(raw_iat, (int, float)) and not isinstance(raw_iat, bool) else None
         arrived = self._windows.seen(jti)
         when = _set_time(payload, time.time() if arrived is None else arrived) + self._retry_tolerance_sec
         for event_type, body in events.items():
@@ -683,7 +687,9 @@ class SignalsReceiver:
         error level, counts the SET as refused, and returns True (the caller queues a retry)."""
         now = time.time()
         first = self._windows.first(jti, now)
-        if now - first < self._removal_retry_sec:
+        iat = getattr(self, "_set_iat", None)
+        old = iat is not None and now - iat > self._removal_retry_sec
+        if now - first < self._removal_retry_sec and not old:
             return False
         self._log.error(
             f"ssf: {what} for SET {jti} ({event_type}) has failed for {_failed_for(now, first)} "

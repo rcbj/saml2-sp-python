@@ -137,13 +137,13 @@ def start_transmitter() -> _Stub:
     return stub
 
 
-def put_set(stub: _Stub, event_type: str, sub_id: dict, extra: dict | None = None, key=_PRIVATE, aud: str | None = None, iss: str | None = None, txn: str | None = None) -> str:
+def put_set(stub: _Stub, event_type: str, sub_id: dict, extra: dict | None = None, key=_PRIVATE, aud: str | None = None, iss: str | None = None, txn: str | None = None, iat: int | None = None) -> str:
     jti = str(uuid.uuid4())
     stub.queue[jti] = jws({
         "iss": iss or stub.url,
         "aud": aud or "my-app",
         "jti": jti,
-        "iat": int(time.time()),
+        "iat": int(time.time()) if iat is None else iat,
         "sub_id": sub_id,
         "events": {event_type: {"event_timestamp": 1, **(extra or {})}},
         **({"txn": txn} if txn else {}),
@@ -787,3 +787,21 @@ def test_running_out_of_the_retry_budget_is_logged_once():
     small.add("e", failing, float("inf"))
     small.run(0.0)
     assert len(log.warnings) == 1, "a list within the budget logs nothing"
+
+
+def test_a_set_older_than_the_bound_is_past_it_however_its_jti_is_remembered(own_stub):
+    receiver = SignalsReceiver(transmitter=own_stub.url, on_end_sessions=lambda ids, event=None: None, log=_quiet())
+    receiver.start()
+    receiver.stop()
+    receiver.track("L-z1", login("zed", "IDP-Z1"))
+
+    def down(_local_id, **_kwargs):
+        raise ConnectionError("the store is down")
+
+    receiver._index.take = down
+    jti = put_set(own_stub, EVENT["account_disabled"], {"format": "iss_sub", "iss": own_stub.url, "sub": "urn:uuid:zed"},
+               iat=int(time.time()) - 16 * 60)
+    receiver.poll_once()
+    receiver.poll_once()
+    assert jti in own_stub.errs, "refused at once: its iat is more than 15 minutes ago"
+    assert len(receiver._retries) == 1
