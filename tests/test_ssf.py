@@ -1119,13 +1119,32 @@ def test_a_listing_is_dropped_with_its_jti_and_never_taken_again_once_evicted():
     from saml2_sp.ssf import receiver as receiver_module
 
     windows = receiver_module._FailureWindows(limit=1)
-    assert windows.listed("a", "e", None, 0.0) == (None, False)
-    assert windows.listed("a", "e", [("s", 1)], 1.0) == ([("s", 1)], False), "a None is replaced"
-    assert windows.listed("a", "e", [("t", 2)], 2.0) == ([("s", 1)], False), "the first read is kept"
+    assert windows.listed("a", "e", None, 0.0) == (None, False, False)
+    assert windows.listed("a", "e", [("s", 1)], 1.0) == ([("s", 1)], False, False), "a None is replaced"
+    assert windows.listed("a", "e", [("t", 2)], 2.0) == ([("s", 1)], False, False), "the first read is kept"
     windows.done("a")
     assert windows._listed == {}, "dropped with the jti"
-    assert windows.listed("b", "e", [("s", 1)], 3.0) == ([("s", 1)], False)
-    assert windows.listed("c", "e", [("u", 3)], 4.0) == ([("u", 3)], False)  # evicts b
+    assert windows.listed("b", "e", [("s", 1)], 3.0) == ([("s", 1)], False, False)
+    assert windows.listed("c", "e", [("u", 3)], 4.0) == ([("u", 3)], False, False)  # evicts b
     assert "b" not in windows._listed
-    assert windows.listed("b", "e", [("s", 1)], 5.0) == (None, True), "evicted: unknown, logged"
-    assert windows.listed("b", "e", [("s", 1)], 6.0) == (None, False), "logged once"
+    assert windows.listed("b", "e", [("s", 1)], 5.0) == (None, True, True), "evicted: unknown, logged"
+    assert windows.listed("b", "e", [("s", 1)], 6.0) == (None, True, False), "logged once"
+
+
+def test_a_retry_takes_the_listing_when_it_first_reads_it(stub):
+    from saml2_sp.token_cache import MemoryRecordStore
+
+    store = MemoryRecordStore()
+    _xan_split(store, ["L-x1"], [])  # the listing too is under k1
+    receiver = SignalsReceiver(transmitter=stub.url, on_end_sessions=lambda ids, event=None: None, session_index=MemorySessionIndex(
+        store=store, cache_key_provider=_keys("k2")("k2")), log=_quiet(), session_removal_retry_sec=0)
+    receiver.start()
+    receiver.stop()
+    put_set(stub, EVENT["account_disabled"], {"format": "iss_sub", "iss": stub.url, "sub": "urn:uuid:xan"})
+    _poll_until(receiver, lambda: len(receiver._retries) == 1)  # past the bound with no listing read
+    receiver.poll_once()
+    assert len(receiver._retries) == 1 and store.get(receiver._index.cache.slot("L-x1")) is not None
+    _xan_split(store, [], ["L-x4"])  # the listing is now under k2
+    receiver.poll_once()
+    assert store.get(receiver._index.cache.slot("L-x1")) is None, "taken and judged in the same run"
+    assert len(receiver._retries) == 0

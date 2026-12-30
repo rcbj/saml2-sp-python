@@ -156,20 +156,22 @@ class _FailureWindows:
         return None if jti is None else self._first.get(jti)
 
     def listed(self, jti, event_type, listed, now):
-        """(the listing a retry judges, whether the jti's was lost and that is not logged yet).
-        listed is this lookup's (slot, generation) pairs, or None when the index listing itself
-        could not be read. The first listing that could be read is kept, a None is replaced by
-        it, and a jti this process stopped tracking gets None: what it listed is unknown, and is
-        never taken afresh."""
+        """(the listing a retry judges, whether the jti was lost, whether that is not logged
+        yet). listed is this lookup's (slot, generation) pairs, or None when the index listing
+        itself could not be read. The first listing that could be read is kept, a None is
+        replaced by it, and a jti this process stopped tracking gets None and lost: what it
+        listed is unknown, and is never taken afresh. The record of an evicted jti is itself
+        bounded (LOCAL_RETRIES_MAX): after that many more evictions the jti is unknown here
+        again, and a failure of it starts a fresh window and a fresh listing."""
         if self.first(jti, now) == float("-inf"):
             unlogged = bool(self._evicted.get(jti))
             if jti in self._evicted:
                 self._evicted[jti] = False
-            return None, unlogged
+            return None, True, unlogged
         held = self._listed.setdefault(jti, {})
         if held.get(event_type) is None:
             held[event_type] = None if listed is None else list(listed)
-        return held[event_type], False
+        return held[event_type], False, False
 
     def done(self, jti):
         self._first.pop(jti, None)
@@ -791,8 +793,8 @@ class SignalsReceiver:
             listed = [tuple(one) for one in (getattr(err, "unreadable", None) or [])]
         # A retry judges the sessions listed when the listing was first read: a delivery again
         # is later, and a session listed by then may be newer than the event.
-        listed, lost = self._windows.listed(jti, event_type, listed, time.time())
-        if lost:
+        listed, lost, unlogged = self._windows.listed(jti, event_type, listed, time.time())
+        if unlogged:
             self._log.warn(f"ssf: SET {jti} ({event_type}) is no longer tracked here; the sessions "
                            "it could not read are kept, and its retry waits until its deadline")
         if not self._past_bound(jti, event_type, "looking up the sessions it names", err):
@@ -800,23 +802,31 @@ class SignalsReceiver:
         iat = _number(payload.get("iat"))
         txn = payload.get("txn") if isinstance(payload.get("txn"), str) else None
         skip = frozenset(queued)
+        # Shared with the retry, which takes the listing itself when none could be read yet.
+        cell = {"listed": listed, "lost": lost}
         self._retries.add(event_type,
-                          lambda: self._end_later(jti, event_type, subject, when, body, iat, txn, listed, skip),
+                          lambda: self._end_later(jti, event_type, subject, when, body, iat, txn, cell, skip),
                           time.time() + self._retry_lifetime())
 
     def _end_later(self, jti, event_type: str, subject: dict, when: float, body, iat=None, txn=None,
-                   listed=None, skip=frozenset()) -> None:
+                   cell=None, skip=frozenset()) -> None:
         """A local retry of an ending whose lookup failed: only sessions tracked at or before
         when are removed, and the callback is told of those. Of the sessions it could not read,
-        only those listed when the event first failed (listed, (slot, generation) pairs) are
-        removed, each only while it is still that sign-in; a newer sign-in is kept, and a slot
-        that kept changing keeps the retry on the list."""
+        only those listed when the listing was first read (cell["listed"], (slot, generation)
+        pairs) are removed, each only while it is still that sign-in; a newer sign-in is kept,
+        and a slot that kept changing keeps the retry on the list. When no listing could be read
+        yet, the first retry that reads one takes it and judges it in the same run, unless the
+        event's jti was lost (cell["lost"])."""
         if event_type not in self._end_on:
             return
         ended, failure = [], None
         ids, lookup_error = self._looking_up(jti, event_type, subject)
-        if listed is not None and isinstance(lookup_error, KeyUnavailableError) \
-                and getattr(lookup_error, "listings_read", False):
+        cell = cell if cell is not None else {"listed": None, "lost": True}
+        read = isinstance(lookup_error, KeyUnavailableError) and getattr(lookup_error, "listings_read", False)
+        if cell["listed"] is None and not cell["lost"] and read:
+            cell["listed"] = [tuple(one) for one in (getattr(lookup_error, "unreadable", None) or [])]
+        listed = cell["listed"]
+        if listed is not None and read:
             # What cannot be read now is judged by what was listed when the event arrived:
             # a session listed since is newer than the event, and is not this retry's.
             lookup_error = None
