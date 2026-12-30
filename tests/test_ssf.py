@@ -837,7 +837,7 @@ def test_a_retry_keeps_an_unreadable_session_listed_after_the_set(stub):
     assert len(receiver._retries) == 0
 
 
-def test_a_retry_keeps_an_unreadable_session_written_again_before_the_drop(stub):
+def test_a_retry_keeps_an_unreadable_session_signed_in_again_before_the_drop(stub):
     from saml2_sp.token_cache import MemoryRecordStore
 
     store = MemoryRecordStore()
@@ -849,11 +849,11 @@ def test_a_retry_keeps_an_unreadable_session_written_again_before_the_drop(stub)
     put_set(stub, EVENT["account_disabled"], {"format": "iss_sub", "iss": stub.url, "sub": "urn:uuid:xan"})
     _poll_until(receiver, lambda: len(receiver._retries) == 1)
     before = store.get(receiver._index.cache.slot("L-x1"))["version"]
-    _xan_split(store, ["L-x1"], ["L-x4"])  # written again by a node holding k1: a new version; then one here
+    _xan_split(store, ["L-x1"], ["L-x4"])  # signed in again on a node holding k1; then one here
     assert store.get(receiver._index.cache.slot("L-x1"))["version"] != before
     receiver.poll_once()
-    assert store.get(receiver._index.cache.slot("L-x1")) is not None, "a changed version is not deleted"
-    assert len(receiver._retries) == 1, "and the retry stays on the list"
+    assert store.get(receiver._index.cache.slot("L-x1")) is not None, "signed in again: a newer sign-in, kept"
+    assert len(receiver._retries) == 0
 
 
 def test_a_session_whose_removal_is_retried_on_its_own_is_reported_once(stub):
@@ -899,7 +899,7 @@ def test_a_lookup_that_fails_for_an_event_that_ends_nothing_is_acknowledged(stub
     assert len(receiver._retries) == 0
 
 
-@pytest.mark.parametrize("iat", [float("inf"), float("-inf"), float("nan")])
+@pytest.mark.parametrize("iat", [float("inf"), float("-inf"), float("nan"), 10 ** 400])
 def test_an_iat_that_is_not_a_finite_number_is_refused(stub, iat):
     receiver = SignalsReceiver(transmitter=stub.url, on_end_sessions=lambda ids, event=None: None, log=_quiet())
     receiver.start()
@@ -936,3 +936,157 @@ def test_an_account_wide_event_naming_only_a_session_with_no_owner_ends_that_ses
     _poll_until(receiver, lambda: jti in stub.acked)
     assert ended == ["L-u1"]
     assert receiver._index.contains("L-p1")
+
+
+def _k1_cache(store, current="k1"):
+    return MemorySessionIndex(store=store, cache_key_provider=_keys("k1", "k2")(current)).cache
+
+
+def test_a_retry_deletes_an_unreadable_session_touched_before_the_drop(stub):
+    from saml2_sp.token_cache import MemoryRecordStore
+
+    store = MemoryRecordStore()
+    _xan_split(store, ["L-x1"], ["L-x0"])  # the listing is last written under k2, so it reads
+    receiver = SignalsReceiver(transmitter=stub.url, on_end_sessions=lambda ids, event=None: None, session_index=MemorySessionIndex(
+        store=store, cache_key_provider=_keys("k2")("k2")), log=_quiet(), session_removal_retry_sec=0)
+    receiver.start()
+    receiver.stop()
+    put_set(stub, EVENT["account_disabled"], {"format": "iss_sub", "iss": stub.url, "sub": "urn:uuid:xan"})
+    _poll_until(receiver, lambda: len(receiver._retries) == 1)
+    other = _k1_cache(store)
+    slot = other.slot("L-x1")
+    body, version = other._read_slot(slot)
+    assert other._cas(slot, version, dict(body, last_used_at=body["last_used_at"] + 1, version=version + 1))  # a touch
+    receiver.poll_once()
+    assert store.get(slot) is None, "the same sign-in, touched: still removed"
+    assert len(receiver._retries) == 0
+
+
+def test_a_retry_whose_index_listing_cannot_be_read_stays_pending(stub):
+    from saml2_sp.token_cache import MemoryRecordStore
+
+    store = MemoryRecordStore()
+    _xan_split(store, ["L-x1"], [])  # the listing too is under k1
+    receiver = SignalsReceiver(transmitter=stub.url, on_end_sessions=lambda ids, event=None: None, session_index=MemorySessionIndex(
+        store=store, cache_key_provider=_keys("k2")("k2")), log=_quiet(), session_removal_retry_sec=0)
+    receiver.start()
+    receiver.stop()
+    put_set(stub, EVENT["account_disabled"], {"format": "iss_sub", "iss": stub.url, "sub": "urn:uuid:xan"})
+    _poll_until(receiver, lambda: len(receiver._retries) == 1)
+    receiver.poll_once()
+    receiver.poll_once()
+    assert len(receiver._retries) == 1, "nothing it cannot list is judged"
+    assert store.get(receiver._index.cache.slot("L-x1")) is not None
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_a_slot_that_has_become_readable_goes_through_the_cut_off(stub, late):
+    from saml2_sp.token_cache import MemoryRecordStore
+
+    store = MemoryRecordStore()
+    _xan_split(store, ["L-x1"], ["L-x0"])
+    ended = []
+    receiver = SignalsReceiver(transmitter=stub.url, on_end_sessions=lambda ids, event=None: ended.extend(ids), session_index=MemorySessionIndex(
+        store=store, cache_key_provider=_keys("k2")("k2")), log=_quiet(), session_removal_retry_sec=0)
+    receiver.start()
+    receiver.stop()
+    # late: the SET was issued ten minutes before these sign-ins, so none of them is its own.
+    put_set(stub, EVENT["account_disabled"], {"format": "iss_sub", "iss": stub.url, "sub": "urn:uuid:xan"},
+            iat=int(time.time()) - 600 if late else None)
+    _poll_until(receiver, lambda: len(receiver._retries) == 1)
+    both = _k1_cache(store, current="k2")
+    body, version = both._read_slot(both.slot("L-x1"))
+    assert both.replace("L-x1", version, body["entry"])  # sealed again under k2: readable here now
+    receiver.poll_once()
+    assert len(receiver._retries) == 0
+    if late:
+        assert receiver._index.contains("L-x1") and "L-x1" not in ended, "newer than the cut-off: kept"
+    else:
+        assert not receiver._index.contains("L-x1") and "L-x1" in ended
+
+
+class _NoPeek:
+    """A replacement index with the required methods only: no peek(), no find_strict()."""
+
+    def __init__(self):
+        self._inner = MemorySessionIndex()
+
+    def add(self, session):
+        self._inner.add(session)
+
+    def take(self, local_id):
+        return self._inner.take(local_id)
+
+    def remove(self, local_id):
+        self._inner.remove(local_id)
+
+    def contains(self, local_id):
+        return self._inner.contains(local_id)
+
+    def by_person(self, person):
+        return self._inner.by_person(person)
+
+    def by_email(self, email):
+        return self._inner.by_email(email)
+
+    def by_idp_session(self, idp_session):
+        return self._inner.by_idp_session(idp_session)
+
+
+def test_an_index_without_peek_ends_what_an_event_names(stub):
+    ended = []
+    receiver = SignalsReceiver(transmitter=stub.url, on_end_sessions=lambda ids, event=None: ended.extend(ids),
+                               session_index=_NoPeek(), log=_quiet())
+    receiver.start()
+    receiver.stop()
+    receiver.track("L-o1", login("ola", "IDP-O1"))
+    receiver.track("L-o2", login("ola", "IDP-O2"))
+    receiver.track("L-p1", login("pat", "IDP-P1"))
+    first = put_set(stub, EVENT["account_disabled"], {"format": "complex", "session": {"format": "opaque", "id": "IDP-O1"}})
+    _poll_until(receiver, lambda: first in stub.acked)
+    assert ended == ["L-o1"], "with no peek() no owner can be found: the session's own"
+    second = put_set(stub, EVENT["account_disabled"], {"format": "iss_sub", "iss": stub.url, "sub": "urn:uuid:pat"})
+    _poll_until(receiver, lambda: second in stub.acked)
+    assert ended == ["L-o1", "L-p1"] and receiver._index.contains("L-o2")
+
+
+def test_a_late_set_ends_no_sign_in_made_after_it_and_one_of_unknown_age(stub):
+    ended = []
+    index = MemorySessionIndex(absolute_lifetime_ms=0)
+    receiver = SignalsReceiver(transmitter=stub.url, on_end_sessions=lambda ids, event=None: ended.extend(ids),
+                               session_index=index, log=_quiet())
+    receiver.start()
+    receiver.stop()
+    receiver.track("L-d1", login("dee", "IDP-D1"))
+    receiver.track("L-d2", login("dee", "IDP-D2"))
+    slot = index.cache.slot("L-d2")
+    body, version = index.cache._read_slot(slot)
+    old = {key: value for key, value in body.items() if key != "created_at"}  # as an earlier release wrote it
+    assert index.cache._cas(slot, version, dict(old, version=version + 1))
+    jti = put_set(stub, EVENT["account_disabled"], {"format": "iss_sub", "iss": stub.url, "sub": "urn:uuid:dee"},
+                  iat=int(time.time()) - 600)
+    _poll_until(receiver, lambda: jti in stub.acked)
+    assert ended == ["L-d2"], "only the sign-in whose age is unknown"
+    assert index.contains("L-d1"), "made ten minutes after the event: kept"
+
+
+def test_what_a_retry_removes_is_what_was_listed_at_the_first_failure(stub):
+    from saml2_sp.token_cache import MemoryRecordStore
+
+    store = MemoryRecordStore()
+    _xan_split(store, ["L-x1"], ["L-x0"])
+    receiver = SignalsReceiver(transmitter=stub.url, on_end_sessions=lambda ids, event=None: None, session_index=MemorySessionIndex(
+        store=store, cache_key_provider=_keys("k2")("k2")), log=_quiet())
+    receiver.start()
+    receiver.stop()
+    jti = put_set(stub, EVENT["account_disabled"], {"format": "iss_sub", "iss": stub.url, "sub": "urn:uuid:xan"})
+    receiver.poll_once()
+    receiver.poll_once()
+    assert jti in stub.queue and len(receiver._retries) == 0, "within the bound: left to be delivered again"
+    _xan_split(store, ["L-x3"], ["L-x4"])  # another node's sign-in between the deliveries; then one here
+    receiver._removal_retry_sec = 0  # the next delivery is past the bound
+    _poll_until(receiver, lambda: len(receiver._retries) == 1)
+    receiver.poll_once()
+    assert store.get(receiver._index.cache.slot("L-x1")) is None
+    assert store.get(receiver._index.cache.slot("L-x3")) is not None, "listed after the first failure: kept"
+

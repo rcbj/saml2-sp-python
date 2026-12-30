@@ -176,7 +176,7 @@ class MemorySessionIndex:
         """The local ids listed under one name ("sub", "email", "sid"). When some listed session
         is under a key this process does not hold, KeyUnavailableError is raised after the rest
         are read, carrying .found (the local ids it could read) and .unreadable (a (slot,
-        version) pair for each it could not). A Shared Signals receiver looks up through this, so a SET ends the sessions
+        generation) pair for each it could not). A Shared Signals receiver looks up through this, so a SET ends the sessions
         it can read and retries the rest."""
         if kind == "email" and isinstance(value, str):
             value = value.lower()
@@ -190,16 +190,17 @@ class MemorySessionIndex:
             raise again from err
 
     def drop_unreadable_slots(self, listed) -> dict:
-        """For the (slot, version) pairs a strict look-up could not read: deletes each slot that
-        still holds that same version, by compare-and-set, so only the sessions listed when the
-        look-up ran are removed. A slot written since (a newer sign-in, a record sealed again) is
-        never deleted here. Returns {"dropped": n, "readable": [local ids that can be read now],
-        "changed": n (slots written since)}; a slot that is gone is in none of them. Its
-        listings are dropped by the next look-up that finds them stale."""
-        dropped, readable, changed = 0, [], 0
+        """For the (slot, generation) pairs a strict look-up could not read: deletes each slot
+        that still holds that sign-in (the same generation; a touch or a re-seal keeps it), by
+        compare-and-set on its current version, read again when another write wins. A slot
+        holding another generation is a newer sign-in and is kept. Returns {"dropped": n,
+        "readable": [local ids that can be read now], "kept": n (newer sign-ins), "pending": n
+        (slots that kept changing)}; a slot that is gone is in none of them. Its listings are
+        dropped by the next look-up that finds them stale."""
+        dropped, readable, kept, pending = 0, [], 0, 0
         for slot, expected in listed:
             for _ in range(_CAS_ATTEMPTS):
-                body, version = self._cache._read_slot(slot)
+                body, version, generation = self._cache._read_slot_generation(slot)
                 if body is None and version is None:
                     break
                 if body is not None:
@@ -207,15 +208,15 @@ class MemorySessionIndex:
                     if entry.get("local_id") and str(entry["local_id"]) not in readable:
                         readable.append(str(entry["local_id"]))
                     break
-                if version != expected:
-                    changed += 1
+                if generation != expected:
+                    kept += 1
                     break
-                if self._cache._cas(slot, expected, None):
+                if self._cache._cas(slot, version, None):
                     dropped += 1
                     break
             else:
-                changed += 1
-        return {"dropped": dropped, "readable": readable, "changed": changed}
+                pending += 1
+        return {"dropped": dropped, "readable": readable, "kept": kept, "pending": pending}
 
     def _find(self, kind: str, value, strict: bool = False) -> list[str]:
         if not value:

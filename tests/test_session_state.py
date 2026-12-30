@@ -748,3 +748,28 @@ def test_taking_a_session_under_an_unknown_key_removes_it_and_a_retry_raises():
     assert old.take("L-u2") is not None, "left for a process that holds the key"
     assert current.take("L-u1") == {"local_id": "L-u1", "expires_at": None}, "removed, with nothing to read"
     assert store.get(current.cache.slot("L-u1")) is None
+
+
+def test_a_generation_names_one_sign_in_and_is_readable_without_the_key():
+    store = token_cache.MemoryRecordStore()
+    both = token_cache.StaticCacheKeyProvider({"k1": KEY_1, "k2": KEY_2}, "k1", INDEX)
+    a = token_cache.SealedCache(store, key_provider=both, namespace="t")
+    a.set("s", {"p": "x"})
+    slot = a.slot("s")
+    first = store.get(slot)["generation"]
+    _entry, version = a.read("s", touch=False)
+    assert a.replace("s", version, {"p": "y"})
+    assert store.get(slot)["generation"] == first, "a write after it keeps it"
+    rotated = token_cache.SealedCache(store, key_provider=token_cache.StaticCacheKeyProvider(
+        {"k1": KEY_1, "k2": KEY_2}, "k2", INDEX), namespace="t")
+    _entry, version = rotated.read("s", touch=False)
+    assert rotated.replace("s", version, {"p": "y"}) and store.get(slot)["kid"] == "k2"
+    assert store.get(slot)["generation"] == first, "and so does a re-seal under another key"
+    blind = token_cache.SealedCache(store, key_provider=token_cache.StaticCacheKeyProvider({"k1": KEY_1}, "k1", INDEX),
+                                    namespace="t")
+    assert blind._read_slot_generation(slot)[0] is None and blind._read_slot_generation(slot)[2] == first
+    a.set("s", {"p": "z"})
+    assert store.get(slot)["generation"] != first, "a new sign-in has a new one"
+    store.set(slot, dict(store.get(slot), generation=first))
+    assert a.read("s")[0] is None, "a clear generation that is not the sealed one: the record is broken"
+
