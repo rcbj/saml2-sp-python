@@ -581,8 +581,16 @@ class SignalsReceiver:
                 look("sub", subject["person"])
             elif subject.get("email"):
                 look("email", subject["email"])
-            if subject.get("idp_session"):
+            if subject.get("idp_session") and (subject.get("person") or subject.get("email")):
                 look("sid", subject["idp_session"])
+            elif subject.get("idp_session"):
+                # An account-wide event that names only a session ends every session of the
+                # people who own that session's sessions; the sessions under the sid alone are
+                # what is ended when no owner can be found.
+                before = len(found)
+                look("sid", subject["idp_session"])
+                for kind, value in self._owners_of(found[before:]):
+                    look(kind, value)
         if problem is not None:
             # The readable sessions travel with the error, so the caller ends them first.
             err = KeyUnavailableError(str(problem))
@@ -591,6 +599,21 @@ class SignalsReceiver:
             err.listings_read = listings_read
             raise err
         return found
+
+    def _owners_of(self, local_ids) -> list[tuple[str, str]]:
+        """The people who own these sessions, as ("sub", person) or, for a session with no
+        person, ("email", address); none when the index has no peek()."""
+        peek = getattr(self._index, "peek", None)
+        if not callable(peek):
+            return []
+        owners: list = []
+        for local_id in local_ids:
+            record = peek(local_id) or {}
+            owner = ("sub", record["person"]) if record.get("person") else \
+                (("email", record["email"]) if record.get("email") else None)
+            if owner is not None and owner not in owners:
+                owners.append(owner)
+        return owners
 
     def _lookup(self, kind: str, value) -> list:
         """A SET's lookup: through the index's find_strict() when it has one, so a listed session
