@@ -164,6 +164,14 @@ def login(person: str, session_index: str):
     )
 
 
+@pytest.fixture()
+def own_stub():
+    """A transmitter of the test's own, for a test that leaves a SET undelivered."""
+    server = start_transmitter()
+    yield server
+    server.close()
+
+
 @pytest.fixture(scope="module")
 def stub():
     server = start_transmitter()
@@ -666,7 +674,8 @@ def test_untrack_of_a_session_under_an_unknown_key_returns_and_removes_it():
     assert store.get(index.cache.slot("L-w1")) is None
 
 
-def test_a_set_ends_the_sessions_it_can_read_and_retries_the_rest(stub):
+def test_a_set_ends_the_sessions_it_can_read_and_retries_the_rest(own_stub):
+    stub = own_stub
     from saml2_sp.token_cache import MemoryRecordStore
 
     store = MemoryRecordStore()
@@ -686,7 +695,8 @@ def test_a_set_ends_the_sessions_it_can_read_and_retries_the_rest(stub):
     assert jti not in stub.acked and jti not in stub.errs, "left to be delivered again for the one it cannot read"
 
 
-def test_past_the_bound_a_retry_removes_a_listed_session_it_cannot_read(stub):
+def test_past_the_bound_a_retry_removes_a_listed_session_it_cannot_read(own_stub):
+    stub = own_stub
     from saml2_sp.token_cache import MemoryRecordStore
 
     store = MemoryRecordStore()
