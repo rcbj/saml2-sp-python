@@ -120,15 +120,20 @@ class MemorySessionIndex:
     def take(self, local_id: str, created_before=None):
         """Remove ``local_id`` and return it, even when it has already expired.
 
-        With created_before (seconds since the epoch), only a session tracked at or before it,
-        compared to the second. A session under a key this process does not hold raises
-        KeyUnavailableError, so a receiver's removal goes through its bound and retry list
-        rather than skipping it."""
+        A session under a key this process does not hold is deleted by compare-and-set on its
+        version, as remove() does, and returned as {"local_id": local_id} alone: its identifiers
+        cannot be read, so it owes no Remove Subject call. With created_before (seconds since
+        the epoch), only a session tracked at or before it, compared to the second, and one
+        under an unknown key raises KeyUnavailableError, since its age cannot be judged."""
         slot = self._cache.slot(local_id)
         for _ in range(_CAS_ATTEMPTS):
             body, version = self._cache._read_slot(slot)
             if body is None and version is not None:
-                raise KeyUnavailableError("a session is sealed under a key this process does not hold")
+                if created_before is not None:
+                    raise KeyUnavailableError("a session is sealed under a key this process does not hold")
+                if self._cache._cas(slot, version, None):
+                    return {"local_id": local_id, "expires_at": None}
+                continue
             if body is None:
                 return None
             if created_before is not None and int(float(body.get("created_at") or 0)) > float(created_before):
@@ -149,10 +154,38 @@ class MemorySessionIndex:
             return False
         return self._cache.get(local_id) is not None
 
-    def _find(self, kind: str, value) -> list[str]:
+    def drop_unreadable(self, local_id: str, raise_instead: bool = False):
+        """Deletes the session only while it is under a key this process does not hold: True
+        when it was, False when there is none, None when a readable session is there (the
+        caller takes that one under its lock). With raise_instead, raises KeyUnavailableError
+        rather than deleting."""
+        slot = self._cache.slot(local_id)
+        for _ in range(_CAS_ATTEMPTS):
+            body, version = self._cache._read_slot(slot)
+            if body is not None:
+                return None
+            if version is None:
+                return False
+            if raise_instead:
+                raise KeyUnavailableError("a session is sealed under a key this process does not hold")
+            if self._cache._cas(slot, version, None):
+                return True
+        raise CacheContentionError("the session kept changing while it was being removed")
+
+    def find_strict(self, kind: str, value) -> list[str]:
+        """The local ids listed under one name ("sub", "email", "sid"); a listed session under a
+        key this process does not hold raises KeyUnavailableError rather than being left out.
+        A Shared Signals receiver looks up through this, so a SET ends every session listed
+        under the person, whatever key it is sealed under."""
+        if kind == "email" and isinstance(value, str):
+            value = value.lower()
+        return self._find(kind, value, strict=True)
+
+    def _find(self, kind: str, value, strict: bool = False) -> list[str]:
         if not value:
             return []
-        return [str(entry["local_id"]) for entry in self._cache.entries_by(kind, value) if entry.get("local_id")]
+        return [str(entry["local_id"]) for entry in self._cache.entries_by(kind, value, strict=strict)
+                if entry.get("local_id")]
 
     def by_person(self, person: str) -> list[str]:
         return self._find("sub", person)

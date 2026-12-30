@@ -137,7 +137,7 @@ def start_transmitter() -> _Stub:
     return stub
 
 
-def put_set(stub: _Stub, event_type: str, sub_id: dict, extra: dict | None = None, key=_PRIVATE, aud: str | None = None, iss: str | None = None) -> str:
+def put_set(stub: _Stub, event_type: str, sub_id: dict, extra: dict | None = None, key=_PRIVATE, aud: str | None = None, iss: str | None = None, txn: str | None = None) -> str:
     jti = str(uuid.uuid4())
     stub.queue[jti] = jws({
         "iss": iss or stub.url,
@@ -146,6 +146,7 @@ def put_set(stub: _Stub, event_type: str, sub_id: dict, extra: dict | None = Non
         "iat": int(time.time()),
         "sub_id": sub_id,
         "events": {event_type: {"event_timestamp": 1, **(extra or {})}},
+        **({"txn": txn} if txn else {}),
     }, key)
     return jti
 
@@ -492,16 +493,16 @@ def test_a_lookup_failure_leaves_the_set_to_be_delivered_again_then_is_refused_a
     receiver.start()
     receiver.stop()
     receiver.track("L-m1", login("mia", "IDP-M1"))
-    real = receiver._index.by_idp_session
+    real = receiver._index.find_strict
     away = {"on": True}
 
-    def by_idp_session(sid):
+    def find_strict(kind, value):
         if away["on"]:
             raise ConnectionError("the store is down")
-        return real(sid)
+        return real(kind, value)
 
-    receiver._index.by_idp_session = by_idp_session
-    jti = put_set(stub, EVENT["session_revoked"], {"format": "complex", "user": {"format": "iss_sub", "iss": stub.url, "sub": "urn:uuid:mia"}, "session": {"format": "opaque", "id": "IDP-M1"}})
+    receiver._index.find_strict = find_strict
+    jti = put_set(stub, EVENT["session_revoked"], {"format": "complex", "user": {"format": "iss_sub", "iss": stub.url, "sub": "urn:uuid:mia"}, "session": {"format": "opaque", "id": "IDP-M1"}}, txn="txn-m1")
     receiver.poll_once()
     receiver.poll_once()
     assert jti not in stub.errs and jti not in stub.acked, "delivered again"
@@ -514,6 +515,7 @@ def test_a_lookup_failure_leaves_the_set_to_be_delivered_again_then_is_refused_a
     assert not receiver._index.contains("L-m1")
     assert ended == [["L-m1"]]
     assert events and before <= events[0].iat <= int(time.time()), "the SET's own iat, not the retry bound"
+    assert events[0].txn == "txn-m1"
 
 
 def test_the_librarys_removals_run_before_a_callback_that_throws_and_the_set_is_acknowledged(stub):
@@ -643,3 +645,67 @@ def test_the_retry_time_is_the_earlier_of_iat_and_the_first_failure():
     windows.first("j", 40.0)
     windows.first("j", 90.0)
     assert windows.seen("j") == 40.0, "the first failure, not the last delivery"
+
+
+def _keys(*names):
+    from saml2_sp.token_cache import StaticCacheKeyProvider
+
+    every = {"k1": bytes(range(32)), "k2": bytes(range(32, 64))}
+    return lambda current: StaticCacheKeyProvider({name: every[name] for name in names}, current, bytes(range(64, 96)))
+
+
+def test_untrack_of_a_session_under_an_unknown_key_returns_and_removes_it():
+    from saml2_sp.token_cache import MemoryRecordStore
+
+    store = MemoryRecordStore()
+    MemorySessionIndex(store=store, cache_key_provider=_keys("k1")("k1")).add(
+        {"local_id": "L-w1", "person": "urn:uuid:wes", "email": "wes@example.com", "idp_session": "IDP-W1", "expires_at": None})
+    index = MemorySessionIndex(store=store, cache_key_provider=_keys("k2")("k2"))
+    receiver = SignalsReceiver("http://127.0.0.1:1", lambda ids, event=None: None, session_index=index, log=_quiet())
+    receiver.untrack("L-w1")
+    assert store.get(index.cache.slot("L-w1")) is None
+
+
+def test_a_set_ends_every_session_listed_under_the_person_whatever_key_it_is_sealed_under(stub):
+    from saml2_sp.token_cache import MemoryRecordStore
+
+    store = MemoryRecordStore()
+    MemorySessionIndex(store=store, cache_key_provider=_keys("k1", "k2")("k1")).add(
+        {"local_id": "L-x1", "person": "urn:uuid:xan", "email": "xan@example.com", "idp_session": "IDP-X1", "expires_at": None})
+    MemorySessionIndex(store=store, cache_key_provider=_keys("k1", "k2")("k2")).add(
+        {"local_id": "L-x2", "person": "urn:uuid:xan", "email": "xan@example.com", "idp_session": "IDP-X2", "expires_at": None})
+    ended = []
+    receiver = SignalsReceiver(transmitter=stub.url, on_end_sessions=lambda ids, event=None: ended.append(list(ids)), session_index=MemorySessionIndex(
+        store=store, cache_key_provider=_keys("k2")("k2")), log=_quiet())
+    receiver.start()
+    receiver.stop()
+    jti = put_set(stub, EVENT["account_disabled"], {"format": "iss_sub", "iss": stub.url, "sub": "urn:uuid:xan"})
+    receiver.poll_once()
+    receiver.poll_once()
+    assert jti not in stub.acked and jti not in stub.errs, "left to be delivered again, not acknowledged with one left"
+    assert ended == []
+
+
+def test_a_retry_whose_session_is_already_gone_tells_the_callback_once(stub):
+    ended = []
+    receiver = SignalsReceiver(transmitter=stub.url, on_end_sessions=lambda ids, event=None: ended.append(list(ids)), log=_quiet(), session_removal_retry_sec=0)
+    receiver.start()
+    receiver.stop()
+    receiver.track("L-y1", login("yan", "IDP-Y1"))
+    real = receiver._index.take
+    calls = []
+
+    def take(local_id, **kwargs):
+        calls.append(local_id)
+        if len(calls) == 1:
+            real(local_id, **kwargs)  # the session goes, then the call fails
+            raise ConnectionError("the store is down")
+        return real(local_id, **kwargs)
+
+    receiver._index.take = take
+    jti = put_set(stub, EVENT["session_revoked"], {"format": "complex", "user": {"format": "iss_sub", "iss": stub.url, "sub": "urn:uuid:yan"}, "session": {"format": "opaque", "id": "IDP-Y1"}})
+    for _ in range(4):
+        receiver.poll_once()
+    assert jti in stub.errs
+    assert ended == [["L-y1"]], "told exactly once"
+    assert len(receiver._retries) == 0

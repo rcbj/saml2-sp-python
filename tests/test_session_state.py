@@ -14,6 +14,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -736,11 +737,14 @@ def test_an_entry_with_no_creation_time_is_covered_by_any_late_retry_and_is_neve
     assert store.get(slot) is None
 
 
-def test_taking_a_session_under_an_unknown_key_raises_rather_than_skipping_it():
+def test_taking_a_session_under_an_unknown_key_removes_it_and_a_retry_raises():
     store = MemoryRecordStore()
     old = MemorySessionIndex(store=store, cache_key_provider=token_cache.StaticCacheKeyProvider({"k1": KEY_1}, "k1", INDEX))
     old.add(_session("L-u1"))
+    old.add(_session("L-u2"))
     current = MemorySessionIndex(store=store, cache_key_provider=token_cache.StaticCacheKeyProvider({"k2": KEY_2}, "k2", INDEX))
     with pytest.raises(token_cache.KeyUnavailableError):
-        current.take("L-u1")
-    assert old.take("L-u1") is not None, "left for a process that holds the key"
+        current.take("L-u2", created_before=time.time())  # its age cannot be judged
+    assert old.take("L-u2") is not None, "left for a process that holds the key"
+    assert current.take("L-u1") == {"local_id": "L-u1", "expires_at": None}, "removed, with nothing to read"
+    assert store.get(current.cache.slot("L-u1")) is None
