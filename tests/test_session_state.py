@@ -773,3 +773,16 @@ def test_a_generation_names_one_sign_in_and_is_readable_without_the_key():
     store.set(slot, dict(store.get(slot), generation=first))
     assert a.read("s")[0] is None, "a clear generation that is not the sealed one: the record is broken"
 
+
+
+def test_a_record_without_a_clear_generation_opens_with_the_sealed_one():
+    store = token_cache.MemoryRecordStore()
+    cache = token_cache.SealedCache(store, key_provider=token_cache.StaticCacheKeyProvider({"k1": KEY_1}, "k1", INDEX),
+                                    namespace="t")
+    cache.set("s", {"p": "x"})
+    slot = cache.slot("s")
+    record = dict(store.get(slot))
+    sealed = record.pop("generation")
+    store.set(slot, record)
+    body, _version, generation = cache._read_slot_generation(slot)
+    assert body["entry"] == {"p": "x"} and generation == sealed

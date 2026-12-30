@@ -125,11 +125,14 @@ class _LocalRetries:
 class _FailureWindows:
     """jti -> when removing what its SET ends first failed, kept until the whole SET is handled.
     At most LOCAL_RETRIES_MAX, the oldest evicted first; a jti evicted from it that fails again
-    is treated as past the bound. The poll thread only."""
+    is treated as past the bound. Also holds, per jti and event type, the sessions a lookup
+    could not read when the listing was first read (listed()), dropped with the jti. The poll
+    thread only."""
 
     def __init__(self, limit=LOCAL_RETRIES_MAX):
         self._first = OrderedDict()
-        self._evicted = OrderedDict()
+        self._evicted = OrderedDict()  # jti -> whether the loss of its listing is still to be logged
+        self._listed: dict = {}
         self._limit = limit
 
     def first(self, jti, now):
@@ -141,6 +144,7 @@ class _FailureWindows:
             return float("-inf")
         while len(self._first) >= self._limit:
             old, _when = self._first.popitem(last=False)
+            self._listed.pop(old, None)
             self._evicted[old] = True
             while len(self._evicted) > self._limit:
                 self._evicted.popitem(last=False)
@@ -151,9 +155,26 @@ class _FailureWindows:
         """When removing what the SET ends first failed, or None."""
         return None if jti is None else self._first.get(jti)
 
+    def listed(self, jti, event_type, listed, now):
+        """(the listing a retry judges, whether the jti's was lost and that is not logged yet).
+        listed is this lookup's (slot, generation) pairs, or None when the index listing itself
+        could not be read. The first listing that could be read is kept, a None is replaced by
+        it, and a jti this process stopped tracking gets None: what it listed is unknown, and is
+        never taken afresh."""
+        if self.first(jti, now) == float("-inf"):
+            unlogged = bool(self._evicted.get(jti))
+            if jti in self._evicted:
+                self._evicted[jti] = False
+            return None, unlogged
+        held = self._listed.setdefault(jti, {})
+        if held.get(event_type) is None:
+            held[event_type] = None if listed is None else list(listed)
+        return held[event_type], False
+
     def done(self, jti):
         self._first.pop(jti, None)
         self._evicted.pop(jti, None)
+        self._listed.pop(jti, None)
 
 
 def _failed_for(now, first):
@@ -224,7 +245,6 @@ class SignalsReceiver:
         self._removal_retry_sec = float(session_removal_retry_sec)
         self._retry_tolerance_sec = float(retry_clock_tolerance_sec)
         self._windows = _FailureWindows()
-        self._first_listed: OrderedDict = OrderedDict()  # (jti, event type) -> what its first failure could not read
         self._set_iat = None  # the iat of the SET being handled; the poll thread only
         self._retries = _LocalRetries(self._log)
         self._refused_removals = 0  # in the SET being handled; the poll thread only
@@ -768,19 +788,15 @@ class SignalsReceiver:
         retried on its own (queued) are left to that retry."""
         listed = None
         if isinstance(err, KeyUnavailableError) and getattr(err, "listings_read", False):
-            listed = [tuple(one) for one in (getattr(err, "unreadable", None) or [])] or None
-        # What was listed is taken at the SET's FIRST failure: a delivery again is later, and a
-        # session listed by then may be newer than the event.
-        key = (jti, event_type)
-        if key in self._first_listed:
-            listed = self._first_listed[key]
-        else:
-            self._first_listed[key] = listed
-            while len(self._first_listed) > LOCAL_RETRIES_MAX:
-                self._first_listed.popitem(last=False)
+            listed = [tuple(one) for one in (getattr(err, "unreadable", None) or [])]
+        # A retry judges the sessions listed when the listing was first read: a delivery again
+        # is later, and a session listed by then may be newer than the event.
+        listed, lost = self._windows.listed(jti, event_type, listed, time.time())
+        if lost:
+            self._log.warn(f"ssf: SET {jti} ({event_type}) is no longer tracked here; the sessions "
+                           "it could not read are kept, and its retry waits until its deadline")
         if not self._past_bound(jti, event_type, "looking up the sessions it names", err):
             raise _ForgetPending(f"a lookup failed ({type(err).__name__})") from err
-        self._first_listed.pop(key, None)
         iat = _number(payload.get("iat"))
         txn = payload.get("txn") if isinstance(payload.get("txn"), str) else None
         skip = frozenset(queued)

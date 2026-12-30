@@ -14,9 +14,9 @@ or, for an application-supplied store with no key provider, the unencrypted form
 The plaintext of an envelope is the JSON of {"version", "generation", "created_at",
 "last_used_at", "entry"}. The generation is drawn afresh by every set() and kept by every
 other write (a touch, a replace, a re-seal under another key), so it names one sign-in; it is
-in clear beside the envelope, and must equal the sealed one, so a process that cannot open the
-record can still tell whether it is the entry it saw before. A record written by an earlier
-release has none.
+in clear beside the envelope, and must equal the sealed one when present, so a process that
+cannot open the record can still tell whether it is the entry it saw before. A record written
+by an earlier release has none, and one without the clear copy opens with the sealed value.
 The additional authenticated data is the length-prefixed (4-byte big-endian) concatenation of
 the UTF-8 of "iya-token-cache/v1", the namespace, the slot and the key id, so an envelope
 moved to another slot, namespace or key id does not open. A record whose tag does not verify,
@@ -357,7 +357,10 @@ def _open(provider, namespace, slot, record):
     version = body.get("version") if isinstance(body, dict) else None
     if (not isinstance(version, int) or isinstance(version, bool) or version != record.get("version")):
         return BROKEN, None
-    if body.get("generation") != record.get("generation"):
+    # A clear generation must be the sealed one; a record without the clear field opens with
+    # the sealed value. A future release that adds a clear field must likewise accept a record
+    # missing it, as written by this one.
+    if "generation" in record and record.get("generation") != body.get("generation"):
         return BROKEN, None
     return OPENED, body
 
