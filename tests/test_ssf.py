@@ -823,14 +823,14 @@ def test_a_retry_keeps_an_unreadable_session_listed_after_the_set(stub):
     from saml2_sp.token_cache import MemoryRecordStore
 
     store = MemoryRecordStore()
-    _xan_split(store, ["L-x1"], [])
+    _xan_split(store, ["L-x1"], ["L-x0"])  # the listing is last written under k2, so it reads
     receiver = SignalsReceiver(transmitter=stub.url, on_end_sessions=lambda ids, event=None: None, session_index=MemorySessionIndex(
         store=store, cache_key_provider=_keys("k2")("k2")), log=_quiet(), session_removal_retry_sec=0)
     receiver.start()
     receiver.stop()
     put_set(stub, EVENT["account_disabled"], {"format": "iss_sub", "iss": stub.url, "sub": "urn:uuid:xan"})
     _poll_until(receiver, lambda: len(receiver._retries) == 1)
-    _xan_split(store, ["L-x3"], [])  # another node's sign-in, after the SET
+    _xan_split(store, ["L-x3"], ["L-x4"])  # another node's sign-in after the SET; then one here
     receiver.poll_once()
     assert store.get(receiver._index.cache.slot("L-x1")) is None, "listed when the SET arrived: removed"
     assert store.get(receiver._index.cache.slot("L-x3")) is not None, "listed after it: kept"
@@ -841,7 +841,7 @@ def test_a_retry_keeps_an_unreadable_session_written_again_before_the_drop(stub)
     from saml2_sp.token_cache import MemoryRecordStore
 
     store = MemoryRecordStore()
-    _xan_split(store, ["L-x1"], [])
+    _xan_split(store, ["L-x1"], ["L-x0"])  # the listing is last written under k2, so it reads
     receiver = SignalsReceiver(transmitter=stub.url, on_end_sessions=lambda ids, event=None: None, session_index=MemorySessionIndex(
         store=store, cache_key_provider=_keys("k2")("k2")), log=_quiet(), session_removal_retry_sec=0)
     receiver.start()
@@ -849,7 +849,7 @@ def test_a_retry_keeps_an_unreadable_session_written_again_before_the_drop(stub)
     put_set(stub, EVENT["account_disabled"], {"format": "iss_sub", "iss": stub.url, "sub": "urn:uuid:xan"})
     _poll_until(receiver, lambda: len(receiver._retries) == 1)
     before = store.get(receiver._index.cache.slot("L-x1"))["version"]
-    _xan_split(store, ["L-x1"], [])  # written again by a node holding k1: a new version
+    _xan_split(store, ["L-x1"], ["L-x4"])  # written again by a node holding k1: a new version; then one here
     assert store.get(receiver._index.cache.slot("L-x1"))["version"] != before
     receiver.poll_once()
     assert store.get(receiver._index.cache.slot("L-x1")) is not None, "a changed version is not deleted"
