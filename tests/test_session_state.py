@@ -100,7 +100,7 @@ def test_the_default_index_is_sealed_and_holds_no_identifier():
     for clear in ("L-1", "alice", "IDP-1", "example.com"):
         assert clear not in dumped
     record = store.get(index.cache.slot("L-1"))
-    assert set(record) == {"v", "kid", "nonce", "ct", "version"} and record["v"] == 1
+    assert set(record) == {"v", "kid", "nonce", "ct", "version", "generation"} and record["v"] == 1
     assert index.contains("L-1") and index.by_person("urn:uuid:alice") == ["L-1"]
     assert index.by_email("ALICE@example.com") == ["L-1"] and index.by_idp_session("IDP-1") == ["L-1"]
     assert isinstance(index.cache._provider, RandomCacheKeyProvider)

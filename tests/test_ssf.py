@@ -332,11 +332,11 @@ def test_a_session_that_could_not_be_removed_leaves_the_set_to_be_delivered_agai
     real = receiver._index.take
     calls = []
 
-    def contended(local_id):
+    def contended(local_id, **kwargs):
         calls.append(local_id)
         if len(calls) == 1:
             raise ConnectionError("the store is down")
-        return real(local_id)
+        return real(local_id, **kwargs)
 
     receiver._index.take = contended
     jti = put_set(stub, EVENT["session_revoked"], {"format": "complex", "user": {"format": "iss_sub", "iss": stub.url, "sub": "urn:uuid:fay"}, "session": {"format": "opaque", "id": "IDP-F1"}})
