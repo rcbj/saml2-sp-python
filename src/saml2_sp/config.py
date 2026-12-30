@@ -31,6 +31,13 @@ class ResolvedConfig:
     def __contains__(self, key: object) -> bool:
         return key in self.__dict__
 
+    def __repr__(self) -> str:
+        """The settings with every private key, secret and password replaced."""
+        from saml2_sp.token_cache import redact
+        return f"ResolvedConfig({redact(dict(self.__dict__))!r})"
+
+    __str__ = __repr__
+
     def ssf_tls(self) -> dict:
         """The TLS options for the Shared Signals receiver's calls to the
         transmitter, as ``SignalsReceiver(tls=...)`` takes them.

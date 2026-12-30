@@ -46,22 +46,25 @@ def _form_of(body) -> dict[str, str]:
 
 
 class ServiceProvider:
-    def __init__(self, config: ResolvedConfig, idp=None, replay_cache=None) -> None:
+    def __init__(self, config: ResolvedConfig, idp=None, replay_cache=None, legacy_replay_keys: bool = True) -> None:
         self.config = config
         self._idp = idp
         self._replay_cache = replay_cache or MemoryReplayCache()
+        # Also check the unhashed key releases before 0.2.0 recorded (rolling upgrades over a
+        # shared replay cache); docs/session-state.md.
+        self._legacy_replay_keys = bool(legacy_replay_keys)
         self._pep = None
 
     @staticmethod
-    def create(config: dict, base_dir: str | None = None, replay_cache=None) -> "ServiceProvider":
-        provider = ServiceProvider(resolve_config(config, base_dir), None, replay_cache)
+    def create(config: dict, base_dir: str | None = None, replay_cache=None, legacy_replay_keys: bool = True) -> "ServiceProvider":
+        provider = ServiceProvider(resolve_config(config, base_dir), None, replay_cache, legacy_replay_keys)
         provider.refresh_metadata()
         provider._start_pep()
         return provider
 
     @staticmethod
-    def from_file(path: str, overrides: dict | None = None, replay_cache=None) -> "ServiceProvider":
-        provider = ServiceProvider(read_config_file(path, overrides), None, replay_cache)
+    def from_file(path: str, overrides: dict | None = None, replay_cache=None, legacy_replay_keys: bool = True) -> "ServiceProvider":
+        provider = ServiceProvider(read_config_file(path, overrides), None, replay_cache, legacy_replay_keys)
         provider.refresh_metadata()
         provider._start_pep()
         return provider
@@ -210,6 +213,7 @@ class ServiceProvider:
             "want_assertions_encrypted": self.config.want_assertions_encrypted,
             "allow_unsolicited": self.config.allow_unsolicited,
             "replay_cache": self._replay_cache,
+            "legacy_replay_keys": self._legacy_replay_keys,
             "expected_request_ids": expected,
         }
         saml_art = form.get("SAMLart") or query.get("SAMLart")
