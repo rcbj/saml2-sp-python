@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 
 from lxml import etree
 
+from saml2_sp.replay import check_and_record
 from saml2_sp.encryption import decrypt_element
 from saml2_sp.errors import SamlError, SamlStatus
 from saml2_sp.signature import verify_signed
@@ -255,7 +256,11 @@ def validate_response(received: dict, ctx: dict) -> SamlLogin:
 
     keep_until_ms = max(_ms(confirmed_until), _ms(not_on_or_after_c) if not_on_or_after_c else 0) + skew
     keep_until = datetime.fromtimestamp(keep_until_ms / 1000, timezone.utc)
-    if ctx["replay_cache"].check_and_record(f"{ctx['idp_entity_id']} {assertion_id}", keep_until):
+    # The cache records a hash of the issuer and assertion ID, never the ID itself (a shared
+    # replay store then holds nothing an assertion could be matched with); the key an earlier
+    # release recorded is checked too while legacy_replay_keys is on.
+    if check_and_record(ctx["replay_cache"], ctx["idp_entity_id"], assertion_id, keep_until,
+                        ctx.get("legacy_replay_keys", True)):
         raise SamlError("replay", f"the assertion {assertion_id} has been accepted before")
 
     login = SamlLogin(
