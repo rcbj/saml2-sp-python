@@ -49,6 +49,10 @@ LOCAL_RETRY_DEFAULT_SEC = 30 * 24 * 3600
 RETRY_CLOCK_TOLERANCE_SEC = 60.0
 
 
+# What _forgetting returns when a removal was put on the local retry list.
+_QUEUED = object()
+
+
 class _RemovalRefused(Exception):
     """Removing what a SET ends kept failing past the bound: the SET is refused (setErrs), and
     each removal that failed is retried locally."""
@@ -129,6 +133,10 @@ class _FailureWindows:
         self._first[jti] = now
         return now
 
+    def seen(self, jti):
+        """When removing what the SET ends first failed, or None."""
+        return None if jti is None else self._first.get(jti)
+
     def done(self, jti):
         self._first.pop(jti, None)
         self._evicted.pop(jti, None)
@@ -139,10 +147,11 @@ def _failed_for(now, first):
 
 
 def _set_time(payload, arrived):
-    """The SET's iat when it carries a number, else the time it arrived."""
+    """The earlier of the SET's iat (when it carries a number) and the time it arrived, which
+    for a SET delivered again is the time of its first failure."""
     iat = payload.get("iat") if isinstance(payload, dict) else None
     if isinstance(iat, (int, float)) and not isinstance(iat, bool):
-        return float(iat)
+        return min(float(iat), float(arrived))
     return float(arrived)
 
 
@@ -466,10 +475,11 @@ class SignalsReceiver:
         if not isinstance(events, dict) or not events:
             raise SamlError("validation", "the SET carries no events")
         # Toward revocation: a retry also ends what was created up to the tolerance after it.
-        when = _set_time(payload, time.time()) + self._retry_tolerance_sec
+        arrived = self._windows.seen(jti)
+        when = _set_time(payload, time.time() if arrived is None else arrived) + self._retry_tolerance_sec
         for event_type, body in events.items():
             subject = subject_of(payload.get("sub_id") if payload.get("sub_id") is not None else (body or {}).get("subject") if isinstance(body, dict) else None, self._config["issuer"])
-            sessions = self._looking_up(jti, event_type, subject, when, body)
+            sessions = self._looking_up(jti, event_type, subject, when, body, payload)
             ends = event_type in self._end_on and len(sessions) > 0
             event = SignalEvent(
                 type=event_type, payload=body or {}, subject=subject, jti=jti, sessions=sessions, ended=ends,
@@ -477,14 +487,16 @@ class SignalsReceiver:
                 txn=payload.get("txn") if isinstance(payload.get("txn"), str) else None,
             )
             if ends:
-                # The library's own removals come first, then the application's callback; a
-                # callback that throws is logged and the SET is still acknowledged.
-                for local_id in sessions:
-                    self._forgetting(jti, event_type, local_id, when)
+                # The library's own removals come first, then the application's callback, told
+                # of each session removed so far, even when a later one fails (pending or
+                # refused); a callback that throws is logged and the SET is still acknowledged.
+                removed = []
                 try:
-                    self._on_end(sessions, event)
-                except Exception as err:
-                    self._log.error(f"ssf: onEndSessions threw for {event_type} (SET {jti} is still acknowledged): {err}")
+                    for local_id in sessions:
+                        if self._forgetting(jti, event_type, local_id, when, event) is not _QUEUED:
+                            removed.append(local_id)
+                finally:
+                    self._tell_ended(removed, event)
             for handler in [*(self._handlers.get(event_type) or []), *(self._handlers.get("*") or [])]:
                 try:
                     handler(event)
@@ -629,7 +641,7 @@ class SignalsReceiver:
         self._refused_removals += 1
         return True
 
-    def _looking_up(self, jti, event_type: str, subject: dict, when: float, body) -> list:
+    def _looking_up(self, jti, event_type: str, subject: dict, when: float, body, payload) -> list:
         """The sessions an event names. A lookup failure leaves the SET to be delivered again,
         within the bound; past it the whole ending (lookup, removals, callback) is retried
         locally and the SET is refused."""
@@ -638,11 +650,13 @@ class SignalsReceiver:
         except Exception as err:
             if not self._past_bound(jti, event_type, "looking up the sessions it names", err):
                 raise _ForgetPending(f"a lookup failed ({type(err).__name__})") from err
-            self._retries.add(event_type, lambda: self._end_later(jti, event_type, subject, when, body),
+            iat = payload.get("iat") if isinstance(payload.get("iat"), (int, float)) and not isinstance(payload.get("iat"), bool) else None
+            txn = payload.get("txn") if isinstance(payload.get("txn"), str) else None
+            self._retries.add(event_type, lambda: self._end_later(jti, event_type, subject, when, body, iat, txn),
                               time.time() + self._retry_lifetime())
             return []
 
-    def _end_later(self, jti, event_type: str, subject: dict, when: float, body) -> None:
+    def _end_later(self, jti, event_type: str, subject: dict, when: float, body, iat=None, txn=None) -> None:
         """A local retry of an ending whose lookup failed: only sessions tracked at or before
         when are removed, and the callback is told of those."""
         if event_type not in self._end_on:
@@ -656,7 +670,7 @@ class SignalsReceiver:
                 failure = err
         if ended:
             event = SignalEvent(type=event_type, payload=body or {}, subject=subject, jti=jti, sessions=ended,
-                                ended=True, iat=when, txn=None)
+                                ended=True, iat=iat, txn=txn)
             try:
                 self._on_end(ended, event)
             except Exception as err:
@@ -664,20 +678,34 @@ class SignalsReceiver:
         if failure is not None:
             raise failure  # kept on the list; the sessions already ended are not asked again
 
-    def _forgetting(self, jti, event_type: str, local_id: str, when: float) -> None:
+    def _forgetting(self, jti, event_type: str, local_id: str, when: float, event=None):
         """Removes a session an event ends. A failure of any kind leaves the SET unacknowledged
         (_ForgetPending), until session_removal_retry_sec have passed since the SET's first
         failure; past that it is logged at error level, the removal (of a session tracked at or
         before when) goes on the local retry list, the rest of the SET is handled, and the SET is
         refused."""
         try:
-            self._forget(local_id)
-            return
+            return self._forget(local_id)
         except Exception as err:
             if not self._past_bound(jti, event_type, "removing a session it ends", err):
                 raise _ForgetPending(f"a session it ends could not be removed ({type(err).__name__})") from err
-            self._retries.add(event_type, lambda: self._forget(local_id, created_before=when),
+            self._retries.add(event_type, lambda: self._retried_forget(local_id, when, event),
                               time.time() + self._retry_lifetime())
+            return _QUEUED
+
+    def _tell_ended(self, removed: list, event) -> None:
+        """on_end_sessions for the sessions removed; a callback that throws is logged."""
+        if not removed or event is None:
+            return
+        try:
+            self._on_end(list(removed), event)
+        except Exception as err:
+            self._log.error(f"ssf: onEndSessions threw for {event.type} (SET {event.jti} is still acknowledged): {err}")
+
+    def _retried_forget(self, local_id: str, when: float, event) -> None:
+        """A local retry of a session's removal; the callback is told once it is removed."""
+        if self._forget(local_id, created_before=when):
+            self._tell_ended([local_id], event)
 
     def _retry_lifetime(self) -> float:
         cache = getattr(self._index, "cache", None)

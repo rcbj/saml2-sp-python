@@ -734,3 +734,13 @@ def test_an_entry_with_no_creation_time_is_covered_by_any_late_retry_and_is_neve
     assert "created_at" not in store.get(slot)["body"], "a read never stamps a creation time"
     assert cache.delete_if_created_by("s", 0.0) is True
     assert store.get(slot) is None
+
+
+def test_taking_a_session_under_an_unknown_key_raises_rather_than_skipping_it():
+    store = MemoryRecordStore()
+    old = MemorySessionIndex(store=store, cache_key_provider=token_cache.StaticCacheKeyProvider({"k1": KEY_1}, "k1", INDEX))
+    old.add(_session("L-u1"))
+    current = MemorySessionIndex(store=store, cache_key_provider=token_cache.StaticCacheKeyProvider({"k2": KEY_2}, "k2", INDEX))
+    with pytest.raises(token_cache.KeyUnavailableError):
+        current.take("L-u1")
+    assert old.take("L-u1") is not None, "left for a process that holds the key"

@@ -121,12 +121,13 @@ class MemorySessionIndex:
         """Remove ``local_id`` and return it, even when it has already expired.
 
         With created_before (seconds since the epoch), only a session tracked at or before it,
-        compared to the second; a session under a key this process does not hold then raises
-        KeyUnavailableError, since its age cannot be judged."""
+        compared to the second. A session under a key this process does not hold raises
+        KeyUnavailableError, so a receiver's removal goes through its bound and retry list
+        rather than skipping it."""
         slot = self._cache.slot(local_id)
         for _ in range(_CAS_ATTEMPTS):
             body, version = self._cache._read_slot(slot)
-            if body is None and version is not None and created_before is not None:
+            if body is None and version is not None:
                 raise KeyUnavailableError("a session is sealed under a key this process does not hold")
             if body is None:
                 return None
